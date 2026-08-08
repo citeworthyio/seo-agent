@@ -7,6 +7,8 @@ import {
   normalizeDelivered,
   normalizeExpected,
   truncateValue,
+  servingNeverExisted,
+  servingEverObserved,
 } from '../src/verify';
 import { runRules } from '../src/rules';
 import type { PageSnapshot } from '../src/crawl';
@@ -268,5 +270,76 @@ describe('dedupe with the shellTitle injection_regression detector', () => {
     expect(regressions).toHaveLength(1);
     // The verification sense went in first, so its richer detail is what lands.
     expect(regressions[0][5]).toContain('approved override is not being served');
+  });
+});
+
+// --- The serving-path gate ---------------------------------------------------
+// "Approved override is not being served" reads to a customer as "your SEO layer
+// STOPPED RUNNING". That is only true if it was ever running. The gate closes on
+// POSITIVE knowledge that no serving path ever existed, and on nothing else —
+// every unknown leaves it open, because suppressing a real outage on a failed
+// read is the unrecoverable error and a false alarm is the recoverable one.
+describe('override verification — serving-path gate', () => {
+  const config = { titleBrandSuffix: ' — Acme' } as any;
+  const withOverride = () => fakeKv({ 'override:/a': JSON.stringify({ title: 'Core' }) });
+  const stale = [snap({ path: '/a', title: 'Stale' })];
+
+  it('everServed:false withholds the findings entirely (and never reads KV)', async () => {
+    const { kv } = withOverride();
+    let listed = false;
+    const overrides = { ...kv, list: async (...a: any[]) => ((listed = true), kv.list(...a)) } as any;
+    expect(await overrideVerificationFindings({ overrides, config }, stale, { everServed: false })).toEqual([]);
+    expect(listed).toBe(false);
+  });
+
+  it('everServed:true leaves the findings exactly as they were', async () => {
+    const { kv } = withOverride();
+    const t = await overrideVerificationFindings({ overrides: kv, config }, stale, { everServed: true });
+    expect(t).toHaveLength(1);
+    expect(t[0].rule).toBe('injection_regression');
+  });
+
+  it('everServed:null (a read we could not make) does NOT gate — unknown fails toward alarming', async () => {
+    const { kv } = withOverride();
+    const t = await overrideVerificationFindings({ overrides: kv, config }, stale, { everServed: null });
+    expect(t).toHaveLength(1);
+  });
+
+  it('absent and explicitly-undefined evidence are identical to today', async () => {
+    const { kv } = withOverride();
+    expect(await overrideVerificationFindings({ overrides: kv, config }, stale)).toHaveLength(1);
+    expect(await overrideVerificationFindings({ overrides: kv, config }, stale, undefined)).toHaveLength(1);
+  });
+
+  it('servingNeverExisted is true for exactly one input', () => {
+    expect(servingNeverExisted({ everServed: false })).toBe(true);
+    expect(servingNeverExisted({ everServed: true })).toBe(false);
+    expect(servingNeverExisted({ everServed: null })).toBe(false);
+    expect(servingNeverExisted(undefined)).toBe(false);
+    expect(servingNeverExisted(null)).toBe(false);
+  });
+
+  // Withholding must read as "verified nothing wrong", NOT as "did not look":
+  // an empty triggered list is what closes rows a previous run opened.
+  it('a gated run resolves an injection_regression a previous run opened', async () => {
+    const { kv } = withOverride();
+    const gated = await overrideVerificationFindings({ overrides: kv, config }, stale, { everServed: false });
+    expect(gated).toEqual([]); // → reconcile sees zero triggered → the open row resolves
+  });
+});
+
+describe('servingEverObserved — the cheap self-derived default', () => {
+  const dbWith = (impl: () => any) => ({ prepare: () => ({ first: async () => impl() }) }) as any;
+
+  it('true when the telemetry table holds any row', async () => {
+    expect(await servingEverObserved(dbWith(() => ({ hit: 1 })))).toBe(true);
+  });
+
+  it('false when the read succeeded and found nothing', async () => {
+    expect(await servingEverObserved(dbWith(() => null))).toBe(false);
+  });
+
+  it('null — never false — when the read throws', async () => {
+    expect(await servingEverObserved(dbWith(() => { throw new Error('no such table: aeo_hits'); }))).toBe(null);
   });
 });

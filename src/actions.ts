@@ -104,7 +104,12 @@ export async function runPipeline(deps: AgentDeps, runId: number) {
     // lands before the shellTitle detector in rules.ts contributes its own
     // injection_regression for the same path — both share the (path, rule) key
     // and runRules keeps the FIRST occurrence, so this more specific detail wins.
-    await sense('override_verify', () => overrideVerificationFindings(deps, snapshots));
+    // `deps.serving` is the host's serving-path evidence, and is absent for
+    // every self-hosted deployment — which is exactly today's behavior. It only
+    // suppresses this sense on POSITIVE knowledge that nothing has ever served
+    // the site, so a customer who approved overrides before installing the
+    // injector is never told their SEO layer stopped running. See verify.ts.
+    await sense('override_verify', () => overrideVerificationFindings(deps, snapshots, deps.serving));
     await sense('telemetry', () => telemetryFindings(deps.db));
     // Change-impact sense: computes any newly-computable d14/d28 verdicts from
     // GSC history (uses the previous run's ingest — GSC lags days regardless)

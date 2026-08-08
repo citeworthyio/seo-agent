@@ -43,6 +43,14 @@ export { runRules, discoveryFindings } from './rules.js';
 export { aeoChecks } from './aeo.js';
 export { ingestGsc } from './gsc.js';
 export { impactFindings } from './impact.js';
+// Override verification — the "is what we approved actually being served" sense,
+// plus its serving-path gate. A host that models its own edge passes
+// `AgentDeps.serving` (or this function's `evidence` argument) so the sense
+// cannot report an outage of a serving path that was never installed; only a
+// positive `everServed: false` gates. `servingEverObserved` is the cheap default
+// derived from this library's own telemetry — read its caveat before using it.
+export { overrideVerificationFindings, verifyOverrides, servingNeverExisted, servingEverObserved } from './verify.js';
+export type { ServingEvidence, OverrideEntry } from './verify.js';
 
 // Citations — weekly answer-engine probes and the findings they raise.
 export { runCitationProbes, citationFindings, citationConfig } from './citations.js';

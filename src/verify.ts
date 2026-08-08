@@ -225,14 +225,86 @@ export async function listPageOverrides(deps: Pick<AgentDeps, 'overrides'>): Pro
 }
 
 /**
+ * ------------------------------------------------------- THE SERVING-PATH GATE
+ *
+ * Evidence about whether ANY serving path (an injector, a managed edge, a proxy
+ * — whatever the host runs) has EVER been live for this site.
+ *
+ * Why the sense needs it: every finding it emits says "approved override is not
+ * being served", which reads to a customer as "your SEO layer STOPPED RUNNING".
+ * That sentence is only true if it was ever running. A user who approves
+ * overrides BEFORE deploying the injector has KV entries the crawl cannot
+ * possibly have observed, and without this gate gets a critical incident for a
+ * layer they never installed.
+ *
+ * THE ASYMMETRY IS DELIBERATE — the gate fires ONLY on positive knowledge that
+ * serving never existed:
+ *   * `everServed === false` — a fact was read and it says no serving path has
+ *     ever existed. The findings are describing an outage of something that was
+ *     never installed; withhold them.
+ *   * `everServed === true`  — it was live. Findings stand.
+ *   * `everServed === null`  — the evidence could not be read (no binding, a
+ *     query threw, a table not migrated). This must NOT gate. A failed read
+ *     silently resolving a real outage is the expensive failure; a false alarm
+ *     is the cheap one. Unknown fails TOWARD alarming.
+ *   * evidence absent entirely — identical to `null`: today's behavior, findings
+ *     emitted. Hosts that do not model serving state are unaffected.
+ */
+export type ServingEvidence = {
+  /**
+   * `true` = a serving path was observed live at some point. `false` = POSITIVE
+   * knowledge that none ever existed. `null` = unknown / read failed — never a
+   * gate (see the asymmetry above).
+   */
+  everServed: boolean | null;
+};
+
+/** Do we POSITIVELY KNOW that no serving path has ever existed for this site? */
+export const servingNeverExisted = (e?: ServingEvidence | null): boolean => e?.everServed === false;
+
+/**
+ * A cheap self-derived answer from the library's OWN data: has the site's edge
+ * tap ever written a telemetry row?
+ *
+ * Offered as a convenience for hosts with no richer signal — the `evidence`
+ * parameter remains the override point, and a host that knows more (an edge
+ * token that was never issued, a managed-edge row that never reached `live`)
+ * should pass its own answer instead.
+ *
+ * RESIDUAL, and why this is not wired in by default: `aeo_hits` is PRUNED on a
+ * retention window (see telemetry.ts). A site that WAS live can, once its rows
+ * age out, look identical to one that never reported — flipping an honest
+ * historical fact into a false `false`. A durable "ever live" signal set once
+ * and never pruned is the real fix, and it belongs to whoever owns the serving
+ * path. Any read failure returns `null`, which never gates.
+ */
+export async function servingEverObserved(db: D1Database): Promise<boolean | null> {
+  try {
+    const row = await db.prepare('SELECT 1 AS hit FROM aeo_hits LIMIT 1').first<{ hit: number }>();
+    return Boolean(row?.hit);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The sense entry point, wired into runPipeline beside aeo/telemetry/impact and
  * isolated the same way (a throw degrades to zero findings from this sense).
+ *
+ * `evidence` is optional and defaults to today's behavior — see ServingEvidence
+ * for the asymmetry. When it says serving never existed the sense returns ZERO
+ * findings rather than skipping the run: an empty result is "verified nothing
+ * wrong", so the caller's normal reconcile RESOLVES any injection_regression it
+ * had already opened, instead of leaving a false incident open forever.
  */
 export async function overrideVerificationFindings(
   deps: Pick<AgentDeps, 'overrides'>,
-  snapshots: PageSnapshot[]
+  snapshots: PageSnapshot[],
+  evidence?: ServingEvidence | null
 ): Promise<Triggered[]> {
   if (snapshots.length === 0) return [];
+  // Before the KV walk: nothing this listing could find is reportable.
+  if (servingNeverExisted(evidence)) return [];
   const entries = await listPageOverrides(deps);
   return verifyOverrides(entries, snapshots);
 }

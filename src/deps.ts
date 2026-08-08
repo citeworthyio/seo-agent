@@ -16,6 +16,7 @@
 import type { SiteConfig, SiteVarEnv } from './config.js';
 import { siteConfigFromEnv } from './config.js';
 import type { DraftJob } from './propose.js';
+import type { ServingEvidence } from './verify.js';
 
 /** Optional API credentials. Absent/empty = that capability stays dormant. */
 export type AgentSecrets = {
@@ -54,6 +55,24 @@ export type AgentDeps = {
    * deliberately should not (a self-hoster crawls their own site).
    */
   originFetch?: typeof fetch;
+  /**
+   * SERVING-PATH EVIDENCE — has anything ever served this site's overrides?
+   *
+   * Read by the pipeline's override-verification sense ONLY, to keep it from
+   * reporting "approved override is not being served" as an outage on a site
+   * whose serving path was never installed. Absent (every self-hosted
+   * deployment, and any host that does not model this) is identical to
+   * `{ everServed: null }` — nothing changes anywhere. See verify.ts's
+   * `ServingEvidence` for the deliberate asymmetry: only a positive `false`
+   * gates; `true`, `null` and absent all leave the findings exactly as they are.
+   *
+   * It lives on deps rather than on SiteConfig because it is not profile data a
+   * host stores and renders — it is a fact a host DERIVES per run from whatever
+   * it knows about its own edge. `servingEverObserved` (verify.ts) is a cheap
+   * default derived from this library's own telemetry, with the pruning caveat
+   * documented there.
+   */
+  serving?: ServingEvidence;
 };
 
 /**

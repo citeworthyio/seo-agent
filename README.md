@@ -221,6 +221,33 @@ into HTML responses with HTMLRewriter, fail-open, no origin changes. Copy
 `injector/wrangler.example.jsonc` → `wrangler.jsonc`, set the route, `ORIGIN_HOST`,
 and the shared `SEO_OVERRIDES` namespace, then `wrangler deploy -c injector/wrangler.jsonc`.
 
+**Is it actually serving?** The `injection_regression` sense (`src/verify.ts`) answers
+that on every run without any configuration: it compares each approved override in KV
+against what the crawl really received, and files a critical per page that disagrees —
+a fail-open route miss, a wrong KV binding, a cache pinned to a pre-override copy, a
+deploy that dropped the SEO Worker.
+
+That finding says *"your SEO layer stopped running"*, which is only true if it was ever
+running. A site that approves overrides **before** the injector is deployed would
+otherwise get a page-by-page incident for a layer it never installed. So the sense takes
+optional **serving-path evidence** — `AgentDeps.serving`, or the third argument to
+`overrideVerificationFindings(deps, snapshots, evidence)`:
+
+| `evidence.everServed` | Behaviour |
+| --- | --- |
+| absent / `undefined` / `null` | Findings emitted — unchanged, and the default everywhere |
+| `true` | Findings emitted |
+| `false` | Findings **withheld** — zero triggered, so any row a previous run opened auto-resolves |
+
+The asymmetry is deliberate: only **positive knowledge** that no serving path ever
+existed suppresses the finding. An unknown (a binding you don't have, a query that
+threw) never does — silently resolving a real outage on a failed read is the
+unrecoverable error; a false alarm is the recoverable one. Self-hosted deployments set
+nothing and see no change. `servingEverObserved(db)` derives a cheap answer from this
+repo's own `aeo_hits` telemetry, but note the caveat in its doc comment: those rows are
+pruned on a retention window, so a long-quiet site that *was* live can eventually read
+as `false`. A host with a durable "ever live" fact should pass that instead.
+
 ### Structured data (JSON-LD)
 
 `jsonld` is a page override field like `title` and `description`, and rides the same
