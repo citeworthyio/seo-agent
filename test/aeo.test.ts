@@ -69,3 +69,64 @@ describe('dayOfYear', () => {
     expect(dayOfYear(new Date('2026-12-31T00:00:00Z'))).toBe(365);
   });
 });
+
+// deps.twinned suppression: a page the host serves a live twin for must not
+// file ai_page_body_empty (the claim is answered), while every other sense on
+// that same page — blocked, errors — keeps measuring. Exercises the REAL
+// aeoChecks pipeline over a stubbed fetch, not a re-implementation.
+import { vi, afterEach } from 'vitest';
+import { aeoChecks } from '../src/aeo';
+import { resolveSiteConfig } from '../src/config';
+
+const SHELL = '<html><body><div id="app"></div><script src="/a.js"></script></body></html>';
+
+function snap(path: string) {
+  return {
+    path, status: 200, title: 't', description: null, canonical: null,
+    ogImage: null, ogType: null, jsonldTypes: [], noindex: false,
+    lastmod: null, error: null, text: null, wordCount: 0,
+  };
+}
+
+function serveAeo(pages: Record<string, { status?: number; body?: string }>) {
+  const fn = vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/robots.txt') return new Response('User-agent: GPTBot\nDisallow:', { headers: { 'content-type': 'text/plain' } });
+    if (path === '/llms.txt' || path === '/llms-full.txt') return new Response('# index', { headers: { 'content-type': 'text/plain' } });
+    const p = pages[path] ?? {};
+    return new Response(p.body ?? SHELL, { status: p.status ?? 200, headers: { 'content-type': 'text/html' } });
+  });
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+
+describe('aeoChecks deps.twinned suppression', () => {
+  const cfg = resolveSiteConfig({ SITE_URL: 'https://example.com' });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('suppresses ai_page_body_empty for twinned paths and keeps it for the rest', async () => {
+    serveAeo({});
+    const out = await aeoChecks(cfg, [snap('/a'), snap('/b')], new Set(['/a']));
+    const empty = out.filter((f) => f.rule === 'ai_page_body_empty').map((f) => f.path);
+    expect(empty).toEqual(['/b']);
+  });
+
+  it('changes nothing when twinned is absent (the self-hosted case)', async () => {
+    serveAeo({});
+    const out = await aeoChecks(cfg, [snap('/a'), snap('/b')]);
+    expect(out.filter((f) => f.rule === 'ai_page_body_empty')).toHaveLength(2);
+  });
+
+  it('still files ai_page_blocked on a twinned page — only the body-empty claim is answered', async () => {
+    serveAeo({ '/a': { status: 403 } });
+    const out = await aeoChecks(cfg, [snap('/a')], new Set(['/a']));
+    expect(out.some((f) => f.rule === 'ai_page_blocked' && f.path === '/a')).toBe(true);
+    expect(out.some((f) => f.rule === 'ai_page_body_empty')).toBe(false);
+  });
+
+  it('does not suppress a readable page it never would have flagged (no false accounting)', async () => {
+    serveAeo({ '/a': { body: `<html><body><article>${'real words here '.repeat(60)}</article></body></html>` } });
+    const out = await aeoChecks(cfg, [snap('/a')], new Set(['/a']));
+    expect(out.some((f) => f.rule === 'ai_page_body_empty')).toBe(false);
+  });
+});

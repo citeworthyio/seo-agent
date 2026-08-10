@@ -211,7 +211,7 @@ async function fetchText(url: string, userAgent: string): Promise<Fetched> {
 
 const AGENT_UA = `seo-agent/${VERSION} (aeo-audit; +https://github.com/citeworthyio/seo-agent)`;
 
-export async function aeoChecks(cfg: SiteConfig, snapshots: PageSnapshot[]): Promise<Triggered[]> {
+export async function aeoChecks(cfg: SiteConfig, snapshots: PageSnapshot[], twinned?: ReadonlySet<string>): Promise<Triggered[]> {
   if (!cfg.aeoChecks) return [];
   const origin = new URL(cfg.siteUrl).origin;
   const out: Triggered[] = [];
@@ -271,6 +271,7 @@ export async function aeoChecks(cfg: SiteConfig, snapshots: PageSnapshot[]): Pro
   const sample = pickSample(pool, SAMPLE_PAGES, dayOfYear(new Date()));
   const fetched = await Promise.all(sample.map((s) => fetchText(`${origin}${s.path}`, cfg.aeoBotUa)));
   const botName = cfg.aeoBotUa.match(/compatible;\s*([\w-]+)/)?.[1] || 'the configured AI bot UA';
+  let suppressed = 0;
   for (let i = 0; i < sample.length; i++) {
     const s = sample[i];
     const r = fetched[i];
@@ -291,10 +292,18 @@ export async function aeoChecks(cfg: SiteConfig, snapshots: PageSnapshot[]): Pro
     const text = visibleBodyText(r.body);
     const hasArticleBody = /"articleBody"\s*:/.test(r.body);
     if (text.length < MIN_VISIBLE_TEXT && !hasArticleBody) {
+      // A twinned page (deps.twinned) stays sampled — the blocked/error senses
+      // above are still true measurements of it — but the body-empty CLAIM is
+      // answered by the host's live twin, so the finding is suppressed here
+      // rather than opened-and-resolved by the host after every run.
+      if (twinned?.has(s.path)) {
+        suppressed++;
+        continue;
+      }
       add(s.path, 'ai_page_body_empty', 'high', `${text.length} chars of visible body text for ${botName} and no articleBody JSON-LD — AI crawlers/fetchers don't execute JS, so this page is unreadable (and uncitable) for them at both index and answer time; serve content in the HTML (SSR/static/AI content lane) or at minimum full text in articleBody`);
     }
   }
 
-  console.log(JSON.stringify({ evt: 'aeo_complete', findings: out.length, sampled: sample.length }));
+  console.log(JSON.stringify({ evt: 'aeo_complete', findings: out.length, sampled: sample.length, twin_suppressed: suppressed }));
   return out;
 }

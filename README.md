@@ -248,6 +248,19 @@ repo's own `aeo_hits` telemetry, but note the caveat in its doc comment: those r
 pruned on a retention window, so a long-quiet site that *was* live can eventually read
 as `false`. A host with a durable "ever live" fact should pass that instead.
 
+**Twinned pages.** A host that serves a readable twin of a page through its own edge
+(say, a markdown copy answering for a JS-shell page) can pass the second kind of
+evidence: `AgentDeps.twinned`, a set of page paths, read only by the
+`ai_page_body_empty` sense. The rule's measurement — the raw HTML has no visible body
+text — stays true of such a page; what stops being true is the claim that AI crawlers
+see nothing there, and only the host knows that. A twinned path is still sampled (the
+blocked and error senses keep measuring it), but `ai_page_body_empty` is withheld, and
+any row a previous run opened auto-resolves exactly as in the table above. Paths must
+match `PageSnapshot.path` exactly (leading slash, no trailing slash, no query string),
+and a host must only include a path while its serving layer is actually live — a twin
+nobody can fetch must not suppress a true finding. Self-hosted deployments set nothing
+and see no change.
+
 ### Structured data (JSON-LD)
 
 `jsonld` is a page override field like `title` and `description`, and rides the same
@@ -849,7 +862,11 @@ default or is optional. See `wrangler.example.jsonc` for the annotated template.
 - Upgrading an existing install: re-run `npm run db:init` after pulling a new version. It's
   idempotent (every table is `CREATE TABLE IF NOT EXISTS`) and adds any tables a newer
   version introduced (e.g. `aeo_hits`, `citations`), so `/status` doesn't error on a
-  database that predates them.
+  database that predates them. It does NOT add COLUMNS to a table you already have —
+  v1.27.0 adds `page_snapshots.text` and `page_snapshots.word_count` (the body text a
+  plain, JS-free fetch delivers, which is what AI crawlers read), so run the two
+  `ALTER TABLE` commands noted beside that table in `schema.sql` once. Both are
+  nullable: existing rows read NULL and no existing query changes behaviour.
 - Reasoning models (e.g. GLM-4.7-Flash) spend tokens thinking before answering — keep
   `max_tokens` generous (the code uses 2048) or `content` comes back empty.
 - Cost at 150 URLs/day: ~150 subrequests + ≤8 small AI drafts — effectively pennies

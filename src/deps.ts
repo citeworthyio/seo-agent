@@ -73,6 +73,21 @@ export type AgentDeps = {
    * documented there.
    */
   serving?: ServingEvidence;
+  /**
+   * TWINNED-PAGE EVIDENCE — page paths the host is currently serving a
+   * readable twin for (e.g. a markdown twin at its edge), read by the
+   * `ai_page_body_empty` sense ONLY, to keep it from filing "AI crawlers see
+   * an empty page here" about a page an agent can already read through the
+   * host's serving path. The rule's measurement (raw HTML has no visible body
+   * text) stays true of the shell; what stops being true is the claim, and
+   * only the host knows that. Same posture as `serving`: absent (every
+   * self-hosted deployment, and any host that does not model twins) changes
+   * nothing anywhere — and a host must only include a path while its serving
+   * layer is actually live, because a twin nobody can fetch must not suppress
+   * a true finding. Membership is an exact string match against
+   * `PageSnapshot.path` (leading slash, no trailing slash, no query string).
+   */
+  twinned?: ReadonlySet<string>;
 };
 
 /**

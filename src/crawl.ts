@@ -168,7 +168,199 @@ export type PageSnapshot = {
   noindex: boolean;
   lastmod: string | null;
   error: string | null;
+  /**
+   * The page's readable body text as a PLAIN FETCH delivers it — no JavaScript
+   * executed, because that is exactly what GPTBot/ClaudeBot see. Whitespace-
+   * collapsed and capped at MAX_SNAPSHOT_TEXT chars; null when the page carries
+   * no readable text at all (a JS shell), which is itself the signal.
+   */
+  text: string | null;
+  /** Words in the FULL collapsed text, counted BEFORE the cap — so a long page's count is honest. */
+  wordCount: number;
 };
+
+/**
+ * How much body text we keep per page. Big enough that the fact-extraction and
+ * JS-shell senses downstream have real material (roughly 600-700 words — an
+ * article's lede and first sections, where a page's verifiable claims live),
+ * small enough that a 2000-page crawl's snapshot write stays a few MB rather
+ * than hundreds. The cap is on STORAGE only: word_count is computed from the
+ * whole page first, so "this page is thin" is never an artifact of the cap.
+ */
+export const MAX_SNAPSHOT_TEXT = 4000;
+
+/**
+ * Elements whose text content is not readable page copy. `script`/`style` are
+ * raw-text elements (their content is code); `noscript` and `template` are
+ * inert as delivered; `svg` and `iframe` carry their own document-ish content
+ * (an inline-SVG <title> is a tooltip, not prose). Each is removed with its
+ * content, up to its own close tag.
+ */
+const NON_TEXT_NAMES = new Set(['script', 'style', 'noscript', 'template', 'svg', 'iframe']);
+/**
+ * Of those, the ones that CANNOT nest: their content is raw text to the parser,
+ * so the first close tag ends them however many opens appear inside (a JS string
+ * holding `<script>` opens nothing). The rest (`template`, `svg`, `iframe`) are
+ * ordinary parsed elements and DO nest, so they need depth counting — without
+ * it, `<svg><svg></svg>LEAK</svg>` ends at the inner close and leaks.
+ */
+const RAW_TEXT_NAMES = new Set(['script', 'style', 'noscript']);
+
+/**
+ * A tag, quote-aware: `<a title="a > b">` is ONE tag, because `>` inside a
+ * quoted attribute value does not close it (nor does it for a browser). The
+ * leading [a-z!/?] class is what keeps prose safe — in "5 < 10 and 20 > 3" the
+ * `<` is followed by a space, so it is text, and a naive /<[^>]*>/ would eat
+ * the middle of the sentence.
+ */
+const TAG = /<[a-z!/?][^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>/gi;
+/** Fallback for a tag with an unbalanced quote (`<a href="x>`), which TAG cannot close. */
+const TAG_LOOSE = /<[a-z!/?][^>]*>/gi;
+/** A final tag left hanging at EOF (`<div class="x`), which no `>` terminates. */
+const TAG_UNTERMINATED = /<[a-z!/?][^>]*$/i;
+/**
+ * One token stream over the document: quote-aware first, loose only where a tag
+ * carries an unbalanced quote. Scanning WHOLE TAGS is what keeps a `<script>`
+ * written inside another tag's attribute value (`<p data-x="<script>">`) from
+ * being read as an element — the `<p …>` token consumes it, so the scanner
+ * never stands at that `<`.
+ */
+const ANY_TAG = `${TAG.source}|${TAG_LOOSE.source}`;
+
+/**
+ * The index just past the close tag of the element `name` opened before `from`,
+ * or -1 when it never closes. Nesting is counted only for elements that can
+ * nest (see RAW_TEXT_NAMES).
+ */
+function findElementEnd(html: string, name: string, from: number): number {
+  // Raw text: the content is NOT markup, so the first close tag ends it and
+  // nothing inside can be read as a tag — `if (a<b) { s = "</script>" }` must
+  // not be tokenised, or the quote in the JS swallows the real close tag.
+  if (RAW_TEXT_NAMES.has(name)) {
+    const close = new RegExp(`</${name}(?=[\\s/>])[^>]*>`, 'gi');
+    close.lastIndex = from;
+    return close.exec(html) ? close.lastIndex : -1;
+  }
+  const token = new RegExp(ANY_TAG, 'gi');
+  token.lastIndex = from;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = token.exec(html))) {
+    const tag = m[0];
+    if (tagName(tag) !== name) continue;
+    if (tag[1] === '/') {
+      depth--;
+      if (depth <= 0) return token.lastIndex;
+    } else if (!tag.endsWith('/>')) {
+      depth++;
+    }
+  }
+  return -1;
+}
+
+/** The lower-cased element name of a whole tag token, or null when it has none. */
+function tagName(tag: string): string | null {
+  return /^<\/?([a-z][a-z0-9]*)/i.exec(tag)?.[1].toLowerCase() ?? null;
+}
+
+/**
+ * Remove the elements whose text is not page copy, content and all.
+ *
+ * An UNCLOSED one owns everything to EOF — that is the parser's rule for a
+ * raw-text element, and the reason this pass may only run on markup that is
+ * already de-commented: a `<script>` inside a comment or an attribute is not an
+ * element, and treating one as the start of an unclosed script would delete the
+ * rest of the page and record a real page as a JS shell.
+ */
+function stripNonTextElements(html: string): string {
+  const scan = new RegExp(ANY_TAG, 'gi');
+  let out = '';
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = scan.exec(html))) {
+    const name = tagName(m[0]);
+    // A SELF-closing `<svg/>` is complete and owns nothing that follows.
+    if (!name || m[0][1] === '/' || !NON_TEXT_NAMES.has(name) || m[0].endsWith('/>')) continue;
+    out += `${html.slice(cursor, m.index)} `;
+    const end = findElementEnd(html, name, scan.lastIndex);
+    if (end < 0) return out;
+    cursor = end;
+    scan.lastIndex = end;
+  }
+  return out + html.slice(cursor);
+}
+
+const NAMED_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  amp: '&', // resolved in the same single pass as the rest — never re-scanned, so "&amp;lt;" stays "&lt;"
+};
+
+/** Decode the entity forms that appear in body copy, in ONE pass (no double-decoding). */
+function decodeTextEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, ref: string) => {
+    if (ref.startsWith('#')) {
+      const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    }
+    return NAMED_ENTITIES[ref.toLowerCase()] ?? whole;
+  });
+}
+
+/**
+ * The readable text of a delivered HTML document, and its honest word count.
+ *
+ * Deliberately a PURE STRING PASS over the already-buffered HTML rather than an
+ * HTMLRewriter text handler, because measurement (workerd, wrangler dev) says a
+ * text handler cannot do this job: a `text` handler on `body` receives the
+ * contents of <script>/<style>/<noscript>/<template>/<svg> too, and calling
+ * `el.remove()` on those elements does NOT suppress it — removal edits the
+ * OUTPUT stream while the handlers still see every token. Only handler
+ * bookkeeping (a skip counter on onEndTag) excludes them, and that variant
+ * still yields no element boundaries, so "<p>Hello</p><p>World</p>" collapses
+ * to "HelloWorld" and every word count on the site is wrong. The string pass
+ * excludes by construction and puts a boundary at every tag — and, unlike an
+ * HTMLRewriter path, it is directly testable in this repo's node test runner.
+ *
+ * Memory: operates on the HTML the crawler already buffers to drain the
+ * rewriter, so it adds no page-size tolerance beyond today's.
+ *
+ * Exported for tests.
+ */
+export function extractBodyText(html: string): { text: string | null; wordCount: number } {
+  // Comments FIRST, as shared/md-extract does in the cloud: a `<script>` written
+  // inside a comment is not a script, and stripping elements before comments
+  // lets one commented-out open tag delete the whole page. An UNTERMINATED
+  // comment is left to the tag pass below (same as md-extract) — it is one tag's
+  // worth of noise, not a reason to drop the document.
+  let s = html.replace(/<!--[\s\S]*?-->/g, ' ');
+  s = stripNonTextElements(s);
+  // <head> is metadata, not copy (title/description are snapshotted separately).
+  // If it never closes, fall back to cutting everything before <body>.
+  if (/<head\b/i.test(s)) {
+    const closed = s.replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/i, ' ');
+    s = closed !== s ? closed : s.replace(/[\s\S]*?<body\b[^>]*>/i, ' ');
+  }
+  // Every remaining tag becomes a word boundary — including <body> itself, so
+  // stray copy rendered before it (browsers hoist it into the body) still counts.
+  s = s.replace(TAG, ' ').replace(TAG_LOOSE, ' ').replace(TAG_UNTERMINATED, ' ');
+  const collapsed = decodeTextEntities(s).replace(/\s+/g, ' ').trim();
+  if (!collapsed) return { text: null, wordCount: 0 };
+
+  // Counted on the FULL text, before the cap. A token needs a letter or a digit
+  // to be a word: bare punctuation left behind by tag removal ("Hello , world .")
+  // would otherwise inflate every count, and word_count is what the thin-page
+  // and JS-shell senses downstream read.
+  const wordCount = collapsed.split(' ').filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+  if (collapsed.length <= MAX_SNAPSHOT_TEXT) return { text: collapsed, wordCount };
+  // Trim to a word boundary so the stored text never ends mid-word.
+  const cut = collapsed.slice(0, MAX_SNAPSHOT_TEXT);
+  const lastSpace = cut.lastIndexOf(' ');
+  return { text: (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd(), wordCount };
+}
 
 type SitemapEntry = { loc: string; lastmod: string | null };
 export type ParsedSitemap = { entries: SitemapEntry[]; sitemaps: string[] };
@@ -240,6 +432,8 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
     noindex: false,
     lastmod: entry.lastmod,
     error: null,
+    text: null,
+    wordCount: 0,
   };
 
   const links: string[] = [];
@@ -258,6 +452,11 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
     }
 
     if ((res.headers.get('content-type') || '').includes('text/html') && res.body) {
+      // Buffer the delivered HTML once, then feed it to BOTH readers: the
+      // rewriter (head metadata) and the text extractor. This is not a new
+      // memory tolerance — draining `rewriter.transform(res)` to an ArrayBuffer,
+      // which is what the head parse already did, buffers the whole document too.
+      const html = await res.text();
       let title = '';
       let jsonldRaw = '';
       // A page-level `nofollow` (meta robots) retracts every link on the page.
@@ -316,8 +515,13 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
         });
       }
       // Drain the transformed stream so the handlers above actually run.
-      await rewriter.transform(res).arrayBuffer();
+      await rewriter
+        .transform(new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } }))
+        .arrayBuffer();
       snap.title = title.trim() || null;
+      const body = extractBodyText(html);
+      snap.text = body.text;
+      snap.wordCount = body.wordCount;
       snap.jsonldTypes = [...new Set([...jsonldRaw.matchAll(/"@type"\s*:\s*"([^"]+)"/g)].map((m) => m[1]))];
       if (collectLinks && !pageNofollow) {
         for (const href of scratchLinks) {
@@ -479,8 +683,8 @@ export async function runCrawl(
   const fetchedAt = new Date().toISOString();
   const insert = deps.db.prepare(
     `INSERT INTO page_snapshots
-     (run_id, path, status, title, description, canonical, og_image, og_type, jsonld_types, noindex, lastmod, error, fetched_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (run_id, path, status, title, description, canonical, og_image, og_type, jsonld_types, noindex, lastmod, error, fetched_at, text, word_count)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   // Chunk the batch — one DB.batch per SNAPSHOT_BATCH_SIZE statements (repo
   // convention; a single unbounded batch can exceed D1's per-batch limit).
@@ -500,7 +704,9 @@ export async function runCrawl(
           s.noindex ? 1 : 0,
           s.lastmod,
           s.error,
-          fetchedAt
+          fetchedAt,
+          s.text,
+          s.wordCount
         )
       )
     );

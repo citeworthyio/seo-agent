@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { parseRobotsRules, robotsAllows, normalizeLink, runCrawl, MAX_CRAWL_DEPTH } from '../src/crawl';
+import { parseRobotsRules, robotsAllows, normalizeLink, runCrawl, MAX_CRAWL_DEPTH, MAX_SNAPSHOT_TEXT } from '../src/crawl';
 import { BYPASS_HEADER, BYPASS_RESOURCE } from '../src/robotstxt';
 import { discoveryFindings } from '../src/rules';
 
@@ -317,5 +317,97 @@ describe('runCrawl homepage-crawl fallback', () => {
     stubHtmlRewriter();
     vi.stubGlobal('fetch', vi.fn(async () => new Response('nope', { status: 404 })));
     await expect(runCrawl(fakeDeps(), 1)).rejects.toThrow(/no pages were reachable/);
+  });
+});
+
+// --- body text through the real crawl path ----------------------------------
+// End-to-end (fetch -> fetchPage -> snapshot -> INSERT binds): the extraction is
+// a pure pass over the buffered HTML, so it runs for real here even though the
+// rewriter beside it is a stand-in.
+describe('runCrawl body-text snapshot', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** Serve ONE page verbatim (not wrapped by `page()`) as the sitemap's only URL. */
+  function serveOne(html: string) {
+    stubHtmlRewriter();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/sitemap.xml') {
+          return new Response('<urlset><url><loc>https://example.com/p</loc></url></urlset>', { status: 200 });
+        }
+        return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+      })
+    );
+  }
+
+  /** Deps that keep every bind row, so we can assert what actually reaches D1. */
+  function recordingDeps() {
+    const rows: unknown[][] = [];
+    return {
+      rows,
+      deps: {
+        db: {
+          prepare: (sql: string) => ({
+            bind: (...b: unknown[]) => {
+              if (sql.includes('INSERT INTO page_snapshots')) rows.push(b);
+              return { run: async () => ({}) };
+            },
+          }),
+          batch: async () => [],
+        },
+        config: { siteUrl: ORIGIN, pageCap: 50 },
+      } as any,
+    };
+  }
+
+  it('captures a content page and writes text + word_count to D1', async () => {
+    serveOne(`<html><head><title>Caching</title></head><body>
+      <h1>How caching works</h1>
+      <style>.hero{color:red}</style>
+      <p>Edge caches keep copies close to readers.</p>
+      <script>window.analytics("LEAKED");</script>
+    </body></html>`);
+    const { rows, deps } = recordingDeps();
+    const { snapshots } = await runCrawl(deps, 1);
+    expect(snapshots[0].text).toBe('How caching works Edge caches keep copies close to readers.');
+    expect(snapshots[0].wordCount).toBe(10);
+    // Last two binds are the new columns, in INSERT order.
+    expect(rows[0].slice(-2)).toEqual([snapshots[0].text, 10]);
+    expect(String(rows[0])).not.toContain('LEAKED');
+  });
+
+  it('reads a JS shell as no text at all', async () => {
+    serveOne(`<html><head><title>App</title><meta name="description" content="An app"></head>
+      <body><div id="root"></div><script src="/bundle.js"></script></body></html>`);
+    const { snapshots } = await runCrawl(recordingDeps().deps, 1);
+    expect(snapshots[0].title).toBe('App'); // head metadata still snapshotted
+    expect(snapshots[0].text).toBeNull();
+    expect(snapshots[0].wordCount).toBe(0);
+  });
+
+  it('caps an oversized page but keeps the word count honest', async () => {
+    const words = 3000;
+    serveOne(`<html><body><p>${Array.from({ length: words }, () => 'word').join(' ')}</p></body></html>`);
+    const { snapshots } = await runCrawl(recordingDeps().deps, 1);
+    expect(snapshots[0].wordCount).toBe(words);
+    expect(snapshots[0].text!.length).toBeLessThanOrEqual(MAX_SNAPSHOT_TEXT);
+  });
+
+  it('leaves text NULL and word_count 0 on a non-HTML response', async () => {
+    stubHtmlRewriter();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/sitemap.xml') {
+          return new Response('<urlset><url><loc>https://example.com/p</loc></url></urlset>', { status: 200 });
+        }
+        return new Response('word word word', { status: 200, headers: { 'content-type': 'text/plain' } });
+      })
+    );
+    const { snapshots } = await runCrawl(recordingDeps().deps, 1);
+    expect(snapshots[0]).toMatchObject({ text: null, wordCount: 0 });
   });
 });

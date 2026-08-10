@@ -48,6 +48,8 @@ const snap = (over: Partial<PageSnapshot> & { path: string }): PageSnapshot => (
   noindex: false,
   lastmod: null,
   error: null,
+  text: null,
+  wordCount: 0,
   ...over,
 });
 

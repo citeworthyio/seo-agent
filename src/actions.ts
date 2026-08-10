@@ -98,7 +98,7 @@ export async function runPipeline(deps: AgentDeps, runId: number) {
         console.error(JSON.stringify({ evt: `${name}_error`, error: err instanceof Error ? err.message : String(err) }));
       }
     };
-    await sense('aeo', () => aeoChecks(deps.config, snapshots));
+    await sense('aeo', () => aeoChecks(deps.config, snapshots, deps.twinned));
     // Override-verification sense: config-free proof that the edge SEO layer is
     // still serving what we approved (KV expected vs crawled delivered). It
     // lands before the shellTitle detector in rules.ts contributes its own

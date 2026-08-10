@@ -38,7 +38,9 @@ export { depsFromEnv } from './deps.js';
 // `claimRun` is how a non-Worker host gets a run id: it atomically inserts the
 // run row, or returns null when a run is already in flight.
 export { startRun, claimRun, runPipeline, statusData } from './actions.js';
-export { runCrawl, prunePageSnapshots } from './crawl.js';
+// `extractBodyText` / `MAX_SNAPSHOT_TEXT` are exported for hosts that want the
+// same JS-free body-text reading the crawl stores (see PageSnapshot.text).
+export { runCrawl, prunePageSnapshots, extractBodyText, MAX_SNAPSHOT_TEXT } from './crawl.js';
 export { runRules, discoveryFindings } from './rules.js';
 export { aeoChecks } from './aeo.js';
 export { ingestGsc } from './gsc.js';

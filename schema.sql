@@ -23,8 +23,33 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
   noindex INTEGER DEFAULT 0,
   lastmod TEXT,               -- from the sitemap entry, when present
   error TEXT,
-  fetched_at TEXT NOT NULL
+  fetched_at TEXT NOT NULL,
+  -- The page's readable body text AS A PLAIN FETCH DELIVERS IT — no JavaScript
+  -- executed, which is exactly what an AI crawler (GPTBot/ClaudeBot) receives.
+  -- Whitespace-collapsed, word-boundary trimmed to 4000 chars (MAX_SNAPSHOT_TEXT
+  -- in crawl.ts). NULL means the delivered HTML carried no readable text at all —
+  -- a JS shell — which is a finding, not a gap. NULL also on non-HTML responses,
+  -- errors, and on any row written before this column existed.
+  text TEXT,
+  -- Words in the FULL text, counted BEFORE the 4000-char cap, so a long page's
+  -- count is honest and "thin content" is never an artifact of the cap. 0 for a
+  -- JS shell; NULL (not 0) on rows that predate the column — read it as
+  -- "unknown", and check `text IS NULL AND word_count IS NULL` before concluding
+  -- anything about an old row.
+  word_count INTEGER
 );
+-- UPGRADING AN EXISTING DATABASE (added v1.27.0): `npm run db:init` is
+-- CREATE-only by design, so it will NOT add page_snapshots.text / .word_count to
+-- a table that already exists — and SQLite has no `ADD COLUMN IF NOT EXISTS`, so
+-- putting the ALTERs here unconditionally would make db:init fail on its second
+-- run and cost this file its idempotency. Run them ONCE by hand instead; a
+-- "duplicate column name" error means you already have them and is safe:
+--   wrangler d1 execute seo-agent-db --remote \
+--     --command "ALTER TABLE page_snapshots ADD COLUMN text TEXT"
+--   wrangler d1 execute seo-agent-db --remote \
+--     --command "ALTER TABLE page_snapshots ADD COLUMN word_count INTEGER"
+-- Both are additive and nullable: every existing row reads NULL, and no query
+-- that predates them changes behaviour.
 CREATE INDEX IF NOT EXISTS idx_snapshots_run ON page_snapshots (run_id);
 CREATE INDEX IF NOT EXISTS idx_snapshots_path ON page_snapshots (path);
 
