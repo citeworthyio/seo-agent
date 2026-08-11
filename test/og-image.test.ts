@@ -145,6 +145,17 @@ function stubHtmlRewriter() {
               append: (content: string) => { html = html.replace('</head>', `${content}</head>`); },
               onEndTag: (cb: (end: { before(c: string, o: { html: boolean }): void }) => void) => { endTagCallbacks.set(selector, cb); },
             });
+          } else if (selector === 'link[rel="canonical"]') {
+            // PRESENCE-GATED like the real parser: the handler (which sets the
+            // sawCanonical flag) runs only when the tag exists.
+            const linkRe = /<link\b[^>]*\brel="canonical"[^>]*>/g;
+            for (const tag of html.match(linkRe) ?? []) {
+              h.element({
+                setAttribute: (n: string, v: string) => {
+                  html = html.replace(tag, tag.replace(new RegExp(`${n}="[^"]*"`), `${n}="${v}"`));
+                },
+              });
+            }
           } else {
             // meta[property="…"] / meta[name="…"] — PRESENCE-GATED, like the
             // real parser: the handler only runs when the tag exists.
@@ -230,5 +241,36 @@ describe('injector — og_image', () => {
     }
     const ok = await serveInjector(WITHOUT_OG, { og_image: 'https://cdn.example.net/x.png?w=1200' });
     expect(ok).toContain('content="https://cdn.example.net/x.png?w=1200"');
+  });
+});
+
+// The three head lanes TOGETHER (fresh-eyes audit 2026-08-11): jsonld appends
+// through its own head element handler while canonical/og share the single
+// end-tag slot — the exact handler-coexistence assumption the one-slot bug
+// lived in, so it is pinned rather than assumed.
+describe('injector — jsonld + canonical + og together', () => {
+  beforeEach(() => stubHtmlRewriter());
+  afterEach(() => vi.unstubAllGlobals());
+  const LD = '{"@context":"https://schema.org","@type":"Article","headline":"x"}';
+
+  it('all three land on a page with none of the tags', async () => {
+    const body = await serveInjector(WITHOUT_OG, {
+      jsonld: LD, canonical: 'https://example.com/x', og_image: 'https://example.com/new.png',
+    });
+    expect(body).toContain(`<script type="application/ld+json">${LD}</script>`);
+    expect(body).toContain('<link rel="canonical" href="https://example.com/x">');
+    expect(body).toContain('<meta property="og:image" content="https://example.com/new.png">');
+    expect(body).toContain('<meta name="twitter:image" content="https://example.com/new.png">');
+  });
+
+  it('an existing canonical is REWRITTEN, not duplicated, beside the og insert', async () => {
+    const page = WITHOUT_OG.replace('</head>', '<link rel="canonical" href="https://old.example.com/x"></head>');
+    const body = await serveInjector(page, {
+      canonical: 'https://example.com/x', og_image: 'https://example.com/new.png',
+    });
+    expect(body).toContain('<link rel="canonical" href="https://example.com/x">');
+    expect(body).not.toContain('old.example.com');
+    expect(body.match(/rel="canonical"/g)).toHaveLength(1);
+    expect(body).toContain('<meta property="og:image" content="https://example.com/new.png">');
   });
 });

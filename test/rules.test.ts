@@ -91,3 +91,70 @@ describe('inferredArticlePrefix', () => {
     ])).toBeNull();
   });
 });
+
+// The inferred section flags only pages SHAPED like the declaring ones
+// (fresh-eyes audit 2026-08-11): the runRules-side filter is exercised through
+// the same pure helpers, so pin the shapes at the inference boundary here and
+// the behavioral cut in the integration below.
+import { runRules } from '../src/rules';
+
+describe('inferred article section — the shape filter', () => {
+  const snap = (path: string, types: string[] = []) => ({
+    path, status: 200, title: 't', description: 'd'.repeat(80), canonical: null,
+    ogImage: 'https://x.test/i.png', ogType: null, jsonldTypes: types, noindex: false,
+    lastmod: null, error: null, text: null, wordCount: null,
+  }) as any;
+  const db = () => ({
+    prepare: () => ({
+      bind: () => ({
+        first: async () => null, all: async () => ({ results: [] }), run: async () => ({}),
+      }),
+      first: async () => null, all: async () => ({ results: [] }), run: async () => ({}),
+    }),
+    batch: async () => [],
+  }) as any;
+  const config = { siteUrl: 'https://x.test', articlePathPrefix: '' } as any;
+
+  async function fired(snaps: any[], cfg = config): Promise<string[]> {
+    const paths: string[] = [];
+    const deps = { db: db(), config: cfg };
+    // runRules writes findings through db; intercept via the triggered list is
+    // internal, so read the upsert instead: simplest honest observation is the
+    // db above recording nothing — so we re-run the check through the public
+    // seam: runRules resolves with counts, and the paths are recovered from the
+    // INSERT bindings.
+    const rows: any[] = [];
+    deps.db.prepare = (sql: string) => ({
+      bind: (...b: any[]) => {
+        if (/INSERT INTO findings/i.test(sql) && b[3] === 'missing_article_jsonld') rows.push(b[2]);
+        return { first: async () => null, all: async () => ({ results: [] }), run: async () => ({}) };
+      },
+      first: async () => null, all: async () => ({ results: [] }), run: async () => ({}),
+    });
+    await runRules(deps, 1, snaps);
+    paths.push(...rows);
+    return paths;
+  }
+
+  it('flags same-depth siblings; spares the index, files, pagination and tag indexes', async () => {
+    const paths = await fired([
+      snap('/blog/a', ['Article']),
+      snap('/blog/b', ['Article']),
+      snap('/blog/c'),              // same shape, no Article → flagged
+      snap('/blog/'),               // section index → spared
+      snap('/blog/rss.xml'),        // file → spared
+      snap('/blog/page/2'),         // deeper than the articles → spared
+      snap('/blog/tags/x'),         // deeper → spared
+      snap('/pricing'),             // outside the section → spared
+    ]);
+    expect(paths).toEqual(['/blog/c']);
+  });
+
+  it('a CONFIGURED prefix keeps the plain startsWith the config always meant', async () => {
+    const paths = await fired(
+      [snap('/blog/'), snap('/blog/page/2'), snap('/blog/a', ['Article']), snap('/blog/b', ['Article'])],
+      { ...config, articlePathPrefix: '/blog/' },
+    );
+    expect(paths.sort()).toEqual(['/blog/', '/blog/page/2']);
+  });
+});

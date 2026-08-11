@@ -41,7 +41,7 @@ export { startRun, claimRun, runPipeline, statusData } from './actions.js';
 // `extractBodyText` / `MAX_SNAPSHOT_TEXT` are exported for hosts that want the
 // same JS-free body-text reading the crawl stores (see PageSnapshot.text).
 export { runCrawl, prunePageSnapshots, extractBodyText, MAX_SNAPSHOT_TEXT } from './crawl.js';
-export { runRules, discoveryFindings } from './rules.js';
+export { inferredArticlePrefix, runRules, discoveryFindings } from './rules.js';
 export { aeoChecks } from './aeo.js';
 export { ingestGsc } from './gsc.js';
 export { impactFindings } from './impact.js';
