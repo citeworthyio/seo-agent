@@ -87,6 +87,17 @@ export {
 
 export { analyticsSummary, analyticsPage, analyticsImpact } from './analytics.js';
 
+// ---------------------------------------------------------------------------
+// MCP — the same stateless Streamable HTTP server the Worker mounts, callable
+// by a host with its own per-tenant deps. `allowTools` narrows the advertised
+// and callable set; a filtered-out tool is invisible to tools/list and answers
+// tools/call exactly as an unknown tool does. MCP_TOOLS / READ_ONLY_TOOLS are
+// the table a host reads to build that allowlist instead of hard-coding names,
+// so a release adding a tool cannot silently widen an existing grant.
+// ---------------------------------------------------------------------------
+export { handleMcp, MCP_TOOLS, READ_ONLY_TOOLS, WRITE_TOOLS } from './mcp.js';
+export type { McpOptions, ToolAccess } from './mcp.js';
+
 // llms.txt — build the answer-engine index from the latest crawl, and propose
 // it for approval. Approving publishes it as a KV resource override
 // (`resource:/llms.txt`), which the site's injector serves.

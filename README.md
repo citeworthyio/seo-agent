@@ -784,6 +784,17 @@ via the 18 tools: `seo_status`, `run_pipeline`, `list_findings`, `dismiss_findin
 `list_overrides`, `list_crawler_hits`, `list_citations`, `run_citation_check`,
 `get_analytics`, `get_change_impact`.
 
+**Embedding it.** `handleMcp(request, deps, ctx, options?)` is exported from the
+library entry point, so a host can mount the same server per tenant with its own
+`AgentDeps`. `options.allowTools` restricts the tool set: a filtered-out tool is
+absent from `tools/list` and answers `tools/call` exactly as an unknown tool
+does. Read the set from the exported table rather than hard-coding names —
+`MCP_TOOLS` (`{name, description, access}` per tool) with `READ_ONLY_TOOLS` and
+`WRITE_TOOLS` derived from it — so a release that adds a tool cannot silently
+widen a grant you already handed out. Omitting `options` is today's behavior,
+unchanged. Note that "read-only" means *mutates nothing*, not *free*:
+`dry_run_draft` still spends model quota per call.
+
 ## Control API
 
 All endpoints require `Authorization: Bearer <AGENT_TOKEN>` (the MCP endpoint too).
