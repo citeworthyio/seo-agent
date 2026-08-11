@@ -133,13 +133,17 @@ function stubHtmlRewriter() {
       const self = this;
       const rewritten = (async () => {
         let html = await res.text();
-        const endTagCallbacks: Array<(end: { before(c: string, o: { html: boolean }): void }) => void> = [];
+        // ONE END-TAG SLOT PER ELEMENT, LAST REGISTRATION WINS — real workerd
+        // semantics. This shim used to run every registered callback, which
+        // kept the two-`.on('head')` canonical/og bug green while production
+        // dropped the canonical insert (fixed in v1.28.1).
+        const endTagCallbacks = new Map<string, (end: { before(c: string, o: { html: boolean }): void }) => void>();
         for (const [selector, h] of self.handlers) {
           if (!h.element) continue;
           if (selector === 'head') {
             h.element({
               append: (content: string) => { html = html.replace('</head>', `${content}</head>`); },
-              onEndTag: (cb: (end: { before(c: string, o: { html: boolean }): void }) => void) => { endTagCallbacks.push(cb); },
+              onEndTag: (cb: (end: { before(c: string, o: { html: boolean }): void }) => void) => { endTagCallbacks.set(selector, cb); },
             });
           } else {
             // meta[property="…"] / meta[name="…"] — PRESENCE-GATED, like the
@@ -156,7 +160,7 @@ function stubHtmlRewriter() {
             }
           }
         }
-        for (const cb of endTagCallbacks) {
+        for (const cb of endTagCallbacks.values()) {
           cb({ before: (content: string) => { html = html.replace('</head>', `${content}</head>`); } });
         }
         return html;
@@ -204,6 +208,19 @@ describe('injector — og_image', () => {
     expect(body).toContain('<meta property="og:image" content="https://example.com/new.png">');
     expect(body).toContain('<meta name="twitter:image" content="https://example.com/new.png">');
     expect(body.indexOf('og:image')).toBeLessThan(body.indexOf('</head>'));
+  });
+
+  it('canonical AND og_image both insert on a page with neither tag — one end-tag slot (v1.28.1)', async () => {
+    // Real workerd keeps one end-tag callback per element; the old engine's
+    // second `.on('head')` handler (og_image's) replaced canonical's, so the
+    // canonical insert silently never served. The shim above now models
+    // last-wins, and this is the case that catches it.
+    const body = await serveInjector(WITHOUT_OG, {
+      canonical: 'https://example.com/x', og_image: 'https://example.com/new.png',
+    });
+    expect(body).toContain('<link rel="canonical" href="https://example.com/x">');
+    expect(body).toContain('<meta property="og:image" content="https://example.com/new.png">');
+    expect(body).toContain('<meta name="twitter:image" content="https://example.com/new.png">');
   });
 
   it('the serve-time belt refuses hostile values, allows CDN query strings', async () => {

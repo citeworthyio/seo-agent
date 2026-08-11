@@ -358,48 +358,43 @@ function inject(res: Response, o: Override): Response {
       },
     });
   }
-  // Canonical URL: rewrite the origin's tag when one exists, INSERT one when
-  // none does. The two cases can't share a handler — a selector only fires on
-  // elements that exist — so the link handler records whether it fired and the
-  // head's END-tag handler (which runs after every child of head, so after any
-  // canonical link) inserts only when it didn't. onEndTag is new to this lane;
-  // the jsonld append above stays as it is because unconditional insertion
-  // never needs the flag.
+  // Canonical URL and social image: rewrite the origin's tag when one exists,
+  // INSERT one when none does. The two cases can't share a handler — a selector
+  // only fires on elements that exist — so the tag handlers record whether they
+  // fired and head's END-tag handler (which runs after every child of head, so
+  // after any of these tags) inserts only what never appeared.
+  //
+  // ONE `head` HANDLER FOR EVERY INSERT (v1.28.1), and this is a production
+  // lesson, not a style choice. Real workerd keeps ONE end-tag callback per
+  // element: a second `el.onEndTag()` from a second `.on('head')` handler
+  // REPLACES the first. With canonical and og_image each registering their own
+  // head handler, og_image's (registered last) won the slot and the canonical
+  // insert silently never ran — a page with no origin canonical tag served the
+  // social image and dropped the canonical. So: the presence flags accumulate
+  // above, and exactly one `.on('head')` registration owns the single onEndTag
+  // every insert shares. The jsonld append above needs no flag and stays as an
+  // element-handler append.
   //
   // Serve-time belt, same posture as jsonld: this Worker reads a KV namespace
   // it does not exclusively own, so a hand-written key must not be able to
-  // break out of the href attribute. The agent stores only values that pass
-  // `invalidCanonicalReason` (http(s) only, no whitespace, quotes, angle
-  // brackets, query, fragment or control characters, bounded length), and a
-  // value that violates that here is skipped, not escaped — at serve time the
-  // safe move is to publish nothing.
-  if (o.canonical && /^https?:\/\//.test(o.canonical) && !/[\s"'<>\\?#\u0000-\u001f\u007f]/.test(o.canonical) && o.canonical.length <= 2048) {
-    const canonical = o.canonical;
-    let sawCanonical = false;
-    rw = rw
-      .on('link[rel="canonical"]', {
-        element(el: { setAttribute(n: string, v: string): void }) {
-          sawCanonical = true;
-          el.setAttribute('href', canonical);
-        },
-      })
-      .on('head', {
-        element(el: { onEndTag(cb: (end: { before(content: string, opts: { html: boolean }): void }) => void): void }) {
-          el.onEndTag((end) => {
-            if (!sawCanonical) end.before(`<link rel="canonical" href="${canonical}">`, { html: true });
-          });
-        },
-      });
+  // break out of the attribute. The agent stores only values that pass
+  // `invalidCanonicalReason` / `invalidOgImageReason` (the og variant allows
+  // query strings), and a value that violates them here is skipped, not
+  // escaped — at serve time the safe move is to publish nothing.
+  const canonical = o.canonical && /^https?:\/\//.test(o.canonical) && !/[\s"'<>\\?#\u0000-\u001f\u007f]/.test(o.canonical) && o.canonical.length <= 2048 ? o.canonical : null;
+  const ogImage = o.og_image && /^https?:\/\//.test(o.og_image) && !/[\s"'<>\\\u0000-\u001f\u007f]/.test(o.og_image) && o.og_image.length <= 2048 ? o.og_image : null;
+  let sawCanonical = false;
+  let sawOg = false;
+  let sawTwitter = false;
+  if (canonical) {
+    rw = rw.on('link[rel="canonical"]', {
+      element(el: { setAttribute(n: string, v: string): void }) {
+        sawCanonical = true;
+        el.setAttribute('href', canonical);
+      },
+    });
   }
-  // Social preview image: the canonical lane's pattern applied to TWO tags —
-  // og:image and twitter:image are each rewritten when present and inserted
-  // when absent, with independent flags (a page may carry one and not the
-  // other). Same serve-time belt shape; the differences mirror the validator's
-  // (invalidOgImageReason): query strings allowed, any http(s) host allowed.
-  if (o.og_image && /^https?:\/\//.test(o.og_image) && !/[\s"'<>\\\u0000-\u001f\u007f]/.test(o.og_image) && o.og_image.length <= 2048) {
-    const ogImage = o.og_image;
-    let sawOg = false;
-    let sawTwitter = false;
+  if (ogImage) {
     rw = rw
       .on('meta[property="og:image"]', {
         element(el: { setAttribute(n: string, v: string): void }) {
@@ -412,15 +407,18 @@ function inject(res: Response, o: Override): Response {
           sawTwitter = true;
           el.setAttribute('content', ogImage);
         },
-      })
-      .on('head', {
-        element(el: { onEndTag(cb: (end: { before(content: string, opts: { html: boolean }): void }) => void): void }) {
-          el.onEndTag((end) => {
-            if (!sawOg) end.before(`<meta property="og:image" content="${ogImage}">`, { html: true });
-            if (!sawTwitter) end.before(`<meta name="twitter:image" content="${ogImage}">`, { html: true });
-          });
-        },
       });
+  }
+  if (canonical || ogImage) {
+    rw = rw.on('head', {
+      element(el: { onEndTag(cb: (end: { before(content: string, opts: { html: boolean }): void }) => void): void }) {
+        el.onEndTag((end) => {
+          if (canonical && !sawCanonical) end.before(`<link rel="canonical" href="${canonical}">`, { html: true });
+          if (ogImage && !sawOg) end.before(`<meta property="og:image" content="${ogImage}">`, { html: true });
+          if (ogImage && !sawTwitter) end.before(`<meta name="twitter:image" content="${ogImage}">`, { html: true });
+        });
+      },
+    });
   }
   return rw.transform(res);
 }
