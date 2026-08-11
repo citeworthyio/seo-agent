@@ -140,6 +140,36 @@ const AI_REFERRER_RE =
 const SEARCH_REFERRER_RE =
   /^(?:(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?|(?:www\.|cn\.)?bing\.com|(?:[a-z0-9-]+\.)?duckduckgo\.com|(?:[a-z]{2}\.)?search\.yahoo\.com|search\.yahoo\.co\.jp|search\.brave\.com|(?:www\.)?ecosia\.org|(?:www\.)?startpage\.com|(?:www\.|lite\.)?qwant\.com|(?:www\.)?kagi\.com|(?:www\.)?mojeek\.com|(?:www\.)?yandex\.(?:com|ru|by|kz|ua|eu|com\.tr)|(?:www\.|m\.)?baidu\.com|(?:m\.)?search\.naver\.com|(?:www\.)?search\.seznam\.cz)$/i;
 
+// One bounded retry for the remote telemetry POST. Still fire-and-forget
+// (called only from inside ctx.waitUntil), still fail-open — every error,
+// including the retry's, is swallowed here so telemetry can never affect
+// serving. The SAME body (and therefore the same batchId minted by the
+// caller) is resent verbatim, never re-minted, so the collector can dedupe
+// the two attempts as one batch. A short fixed delay plus a total time cap
+// bound how long this can hold the isolate open — a hung collector can
+// never pin it indefinitely.
+const TELEMETRY_RETRY_DELAY_MS = 2000;
+const TELEMETRY_TOTAL_TIMEOUT_MS = 5000;
+
+async function sendTelemetryWithRetry(url: string, headers: Record<string, string>, body: string): Promise<void> {
+  const deadline = Date.now() + TELEMETRY_TOTAL_TIMEOUT_MS;
+  const attempt = async (): Promise<Response> => fetch(url, { method: 'POST', headers, body });
+  try {
+    const res = await attempt();
+    if (res.status < 500) return; // 2xx/4xx: done, whatever the outcome — never retry a client error
+  } catch {
+    // first attempt failed outright — fall through to the retry
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return; // no time budget left; drop it rather than risk pinning the isolate
+  await new Promise((resolve) => setTimeout(resolve, Math.min(TELEMETRY_RETRY_DELAY_MS, remaining)));
+  try {
+    await attempt();
+  } catch {
+    // swallowed — telemetry must never affect serving
+  }
+}
+
 function tapAeo(env: Env, ctx: ExecutionContext, request: Request, path: string, status: number, served: string): void {
   try {
     const db = (env as Env & { TELEMETRY?: D1Lite }).TELEMETRY;
@@ -200,13 +230,25 @@ function tapAeo(env: Env, ctx: ExecutionContext, request: Request, path: string,
       );
     } else if (remoteUrl) {
       const token = (env as Env & { EDGE_TOKEN?: string }).EDGE_TOKEN;
-      ctx.waitUntil(
-        fetch(remoteUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-          body: JSON.stringify({ ts: new Date().toISOString(), kind, bot, referrer: refHost, path, status, served, ua: ua.slice(0, 200) }),
-        }).catch(() => {})
-      );
+      // batchId: minted ONCE per POST payload here, then reused verbatim on
+      // the one retry below so the collector can dedupe the two attempts as
+      // the same batch. Wire contract: optional `batchId`, matching
+      // /^[A-Za-z0-9_-]{8,64}$/ — crypto.randomUUID() always satisfies it.
+      // Collectors that don't understand the field simply ignore it, so old
+      // and new injectors both keep working against any collector version.
+      const body = JSON.stringify({
+        ts: new Date().toISOString(),
+        kind,
+        bot,
+        referrer: refHost,
+        path,
+        status,
+        served,
+        ua: ua.slice(0, 200),
+        batchId: crypto.randomUUID(),
+      });
+      const headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+      ctx.waitUntil(sendTelemetryWithRetry(remoteUrl, headers, body));
     }
   } catch {
     // telemetry must never affect serving
