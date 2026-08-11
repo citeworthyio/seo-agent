@@ -1,6 +1,6 @@
 {
   "name": "seo-agent",
-  "version": "1.28.0",
+  "version": "1.28.1",
   "description": "An automated, Cloudflare-based SEO agent for large content sites.",
   "type": "module",
   "main": "src/lib.ts",
