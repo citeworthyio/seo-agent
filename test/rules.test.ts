@@ -33,3 +33,61 @@ describe('validateTitle', () => {
     expect(validateTitle('About Alan Wizemann | Alan Wizemann')).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// The article prefix, inferred from the crawl (v1.29.0). The check used to be
+// exactly as good as the operator's memory of ARTICLE_PATH_PREFIX; now the
+// crawl's own Article declarations name the section, conservatively.
+import { inferredArticlePrefix } from '../src/rules';
+
+describe('inferredArticlePrefix', () => {
+  const page = (path: string, types: string[] = []) => ({ path, jsonldTypes: types });
+
+  it('names the section when two or more pages under one segment declare Article', () => {
+    expect(inferredArticlePrefix([
+      page('/blog/a', ['Article']),
+      page('/blog/b', ['Article']),
+      page('/blog/c'),
+      page('/pricing'),
+    ])).toBe('/blog/');
+  });
+
+  it('one declaring page names itself, not a section', () => {
+    expect(inferredArticlePrefix([
+      page('/blog/a', ['Article']),
+      page('/blog/b'),
+    ])).toBeNull();
+  });
+
+  it('root-level Article pages carry no section — never infers "/"', () => {
+    expect(inferredArticlePrefix([
+      page('/a', ['Article']),
+      page('/b', ['Article']),
+    ])).toBeNull();
+  });
+
+  it('the busiest section wins; ties break alphabetically, so runs never churn', () => {
+    expect(inferredArticlePrefix([
+      page('/news/a', ['Article']), page('/news/b', ['Article']), page('/news/c', ['Article']),
+      page('/blog/a', ['Article']), page('/blog/b', ['Article']),
+    ])).toBe('/news/');
+    expect(inferredArticlePrefix([
+      page('/news/a', ['Article']), page('/news/b', ['Article']),
+      page('/blog/a', ['Article']), page('/blog/b', ['Article']),
+    ])).toBe('/blog/');
+  });
+
+  it('nested paths still cluster under the FIRST segment', () => {
+    expect(inferredArticlePrefix([
+      page('/blog/2026/a', ['Article']),
+      page('/blog/2026/b', ['Article']),
+    ])).toBe('/blog/');
+  });
+
+  it('non-Article types do not count toward a section', () => {
+    expect(inferredArticlePrefix([
+      page('/blog/a', ['Product']),
+      page('/blog/b', ['FAQPage']),
+    ])).toBeNull();
+  });
+});

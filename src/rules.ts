@@ -131,6 +131,53 @@ export function mutedKeys(rows: { id: number; path: string; rule: string; status
   return muted;
 }
 
+/**
+ * ------------------------------ THE ARTICLE PREFIX, INFERRED FROM THE CRAWL
+ *
+ * `missing_article_jsonld` used to fire only under a hand-configured
+ * ARTICLE_PATH_PREFIX, which made the check exactly as good as the operator's
+ * memory of a config var. The crawl already knows which pages declare
+ * `Article` JSON-LD, and article sections cluster under a path segment — so
+ * when TWO OR MORE pages under one first segment declare Article, that
+ * segment IS the site's article section, and the siblings under it that
+ * DON'T declare Article are precisely the finding worth raising.
+ *
+ * Deliberately conservative, in both directions:
+ *   * TWO declaring pages, not one — one page's markup names itself, not a
+ *     section.
+ *   * FIRST path segment only, and never '/': root-level Article pages carry
+ *     no section, and inferring '/' would declare the whole site an article.
+ *   * A CONFIGURED prefix always wins (runRules checks config first): the
+ *     operator saying '/blog/' must not be second-guessed by a '/news/'
+ *     cluster.
+ *   * Ties break toward MORE declaring pages, then alphabetically — the same
+ *     crawl always infers the same prefix, so findings don't churn between
+ *     runs.
+ *
+ * Exported for the host's own surfaces (a dashboard that wants to SAY what
+ * was inferred) and for tests; pure over the snapshot list.
+ */
+export function inferredArticlePrefix(
+  snapshots: (Pick<PageSnapshot, 'path'> & Partial<Pick<PageSnapshot, 'jsonldTypes'>>)[],
+): string | null {
+  const counts = new Map<string, number>();
+  for (const s of snapshots) {
+    // Tolerant of rows that predate jsonld_types capture: a page whose types
+    // were never recorded declares nothing, it does not crash the audit.
+    if (!(s.jsonldTypes ?? []).includes('Article')) continue;
+    const seg = /^\/([^/]+)\//.exec(s.path);
+    if (!seg) continue;
+    const prefix = `/${seg[1]}/`;
+    counts.set(prefix, (counts.get(prefix) ?? 0) + 1);
+  }
+  let best: string | null = null;
+  let bestCount = 1; // require >= 2
+  for (const [prefix, n] of [...counts].sort(([a], [b]) => a.localeCompare(b))) {
+    if (n > bestCount) { best = prefix; bestCount = n; }
+  }
+  return best;
+}
+
 export async function runRules(
   deps: Pick<AgentDeps, 'db' | 'config'>,
   runId: number,
@@ -151,6 +198,11 @@ export async function runRules(
     triggered.push({ path, rule, severity, detail });
 
   const titleGroups = new Map<string, string[]>();
+
+  // The article section: the operator's word when given, the crawl's own
+  // clustering when not (see inferredArticlePrefix). Computed once, before the
+  // loop, so every page is judged against the same section.
+  const articlePrefix = cfg.articlePathPrefix || inferredArticlePrefix(snapshots);
 
   for (const s of snapshots) {
     if (s.status === 0 || s.status >= 400) {
@@ -228,8 +280,10 @@ export async function runRules(
 
     if (!s.ogImage) add(s.path, 'missing_og_image', 'medium', 'no og:image delivered');
     if (s.noindex) add(s.path, 'noindex_in_sitemap', 'high', 'page is noindexed but listed in the sitemap');
-    if (cfg.articlePathPrefix && s.path.startsWith(cfg.articlePathPrefix) && !s.jsonldTypes.includes('Article')) {
-      add(s.path, 'missing_article_jsonld', 'medium', `article page without Article JSON-LD (saw: ${s.jsonldTypes.join(', ') || 'none'})`);
+    if (articlePrefix && s.path.startsWith(articlePrefix) && !s.jsonldTypes.includes('Article')) {
+      add(s.path, 'missing_article_jsonld', 'medium',
+        `article page without Article JSON-LD (saw: ${s.jsonldTypes.join(', ') || 'none'})${
+          cfg.articlePathPrefix ? '' : ` — section ${articlePrefix} inferred from sibling pages that declare Article`}`);
     }
   }
 
