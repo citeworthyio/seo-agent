@@ -36,7 +36,19 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
   -- JS shell; NULL (not 0) on rows that predate the column — read it as
   -- "unknown", and check `text IS NULL AND word_count IS NULL` before concluding
   -- anything about an old row.
-  word_count INTEGER
+  word_count INTEGER,
+  -- Article JSON-LD's own dates, as the page declares them. NORMALIZED ISO 8601
+  -- (`new Date(v).toISOString()`) or NULL: a value that did not parse as a date
+  -- is dropped rather than passed through, because a feed printing an invented
+  -- or unparseable date is worse than one that omits the entry. NULL on every
+  -- non-Article page, when the markup omits the field, and on rows that predate
+  -- these columns — so NULL means "we have no trustworthy date", never "now".
+  date_published TEXT,
+  date_modified TEXT,
+  -- The FIRST author name the Article node yields: `author` as a string,
+  -- `author.name` of a Person/Organization node, or the first entry of an
+  -- author array. NULL when absent or not a name.
+  author TEXT
 );
 -- UPGRADING AN EXISTING DATABASE (added v1.27.0): `npm run db:init` is
 -- CREATE-only by design, so it will NOT add page_snapshots.text / .word_count to
@@ -50,6 +62,13 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
 --     --command "ALTER TABLE page_snapshots ADD COLUMN word_count INTEGER"
 -- Both are additive and nullable: every existing row reads NULL, and no query
 -- that predates them changes behaviour.
+-- Same procedure for the article columns (added v1.30.0), same reasoning:
+--   wrangler d1 execute seo-agent-db --remote \
+--     --command "ALTER TABLE page_snapshots ADD COLUMN date_published TEXT"
+--   wrangler d1 execute seo-agent-db --remote \
+--     --command "ALTER TABLE page_snapshots ADD COLUMN date_modified TEXT"
+--   wrangler d1 execute seo-agent-db --remote \
+--     --command "ALTER TABLE page_snapshots ADD COLUMN author TEXT"
 CREATE INDEX IF NOT EXISTS idx_snapshots_run ON page_snapshots (run_id);
 CREATE INDEX IF NOT EXISTS idx_snapshots_path ON page_snapshots (path);
 

@@ -324,43 +324,43 @@ describe('runCrawl homepage-crawl fallback', () => {
 // End-to-end (fetch -> fetchPage -> snapshot -> INSERT binds): the extraction is
 // a pure pass over the buffered HTML, so it runs for real here even though the
 // rewriter beside it is a stand-in.
+/** Serve ONE page verbatim (not wrapped by `page()`) as the sitemap's only URL. */
+function serveOne(html: string) {
+  stubHtmlRewriter();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/sitemap.xml') {
+        return new Response('<urlset><url><loc>https://example.com/p</loc></url></urlset>', { status: 200 });
+      }
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    })
+  );
+}
+
+/** Deps that keep every bind row, so we can assert what actually reaches D1. */
+function recordingDeps() {
+  const rows: unknown[][] = [];
+  return {
+    rows,
+    deps: {
+      db: {
+        prepare: (sql: string) => ({
+          bind: (...b: unknown[]) => {
+            if (sql.includes('INSERT INTO page_snapshots')) rows.push(b);
+            return { run: async () => ({}) };
+          },
+        }),
+        batch: async () => [],
+      },
+      config: { siteUrl: ORIGIN, pageCap: 50 },
+    } as any,
+  };
+}
+
 describe('runCrawl body-text snapshot', () => {
   afterEach(() => vi.unstubAllGlobals());
-
-  /** Serve ONE page verbatim (not wrapped by `page()`) as the sitemap's only URL. */
-  function serveOne(html: string) {
-    stubHtmlRewriter();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo) => {
-        const url = new URL(String(input));
-        if (url.pathname === '/sitemap.xml') {
-          return new Response('<urlset><url><loc>https://example.com/p</loc></url></urlset>', { status: 200 });
-        }
-        return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
-      })
-    );
-  }
-
-  /** Deps that keep every bind row, so we can assert what actually reaches D1. */
-  function recordingDeps() {
-    const rows: unknown[][] = [];
-    return {
-      rows,
-      deps: {
-        db: {
-          prepare: (sql: string) => ({
-            bind: (...b: unknown[]) => {
-              if (sql.includes('INSERT INTO page_snapshots')) rows.push(b);
-              return { run: async () => ({}) };
-            },
-          }),
-          batch: async () => [],
-        },
-        config: { siteUrl: ORIGIN, pageCap: 50 },
-      } as any,
-    };
-  }
 
   it('captures a content page and writes text + word_count to D1', async () => {
     serveOne(`<html><head><title>Caching</title></head><body>
@@ -373,8 +373,8 @@ describe('runCrawl body-text snapshot', () => {
     const { snapshots } = await runCrawl(deps, 1);
     expect(snapshots[0].text).toBe('How caching works Edge caches keep copies close to readers.');
     expect(snapshots[0].wordCount).toBe(10);
-    // Last two binds are the new columns, in INSERT order.
-    expect(rows[0].slice(-2)).toEqual([snapshots[0].text, 10]);
+    // text + word_count sit just before the three article columns, in INSERT order.
+    expect(rows[0].slice(-5, -3)).toEqual([snapshots[0].text, 10]);
     expect(String(rows[0])).not.toContain('LEAKED');
   });
 
@@ -409,5 +409,88 @@ describe('runCrawl body-text snapshot', () => {
     );
     const { snapshots } = await runCrawl(recordingDeps().deps, 1);
     expect(snapshots[0]).toMatchObject({ text: null, wordCount: 0 });
+  });
+});
+
+// --- Article JSON-LD dates and byline ---------------------------------------
+// Same end-to-end path: what the crawl writes into the last three INSERT binds
+// (date_published, date_modified, author) is what the feed will later print, so
+// these assert the stored row, not the parse in isolation.
+describe('runCrawl article JSON-LD', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** The three article binds, in INSERT order. */
+  const articleBinds = (row: unknown[]) => row.slice(-3);
+
+  /** A page whose only ld+json block is `json` (given verbatim, so tests can malform it). */
+  const ldPage = (json: string) =>
+    `<html><head><title>Post</title><script type="application/ld+json">${json}</script></head>
+     <body><p>Body copy.</p></body></html>`;
+
+  it('stores an Article node’s dates and author, normalized to ISO', async () => {
+    serveOne(ldPage(`{"@context":"https://schema.org","@type":"Article","headline":"A",
+      "datePublished":"2026-03-01T09:30:00+02:00","dateModified":"2026-03-04","author":"Ada Lovelace"}`));
+    const { rows, deps } = recordingDeps();
+    const { snapshots } = await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual(['2026-03-01T07:30:00.000Z', '2026-03-04T00:00:00.000Z', 'Ada Lovelace']);
+    expect(snapshots[0].datePublished).toBe('2026-03-01T07:30:00.000Z');
+  });
+
+  it('finds the Article inside an @graph, and takes a Person author’s name', async () => {
+    serveOne(ldPage(`{"@context":"https://schema.org","@graph":[
+      {"@type":"WebSite","name":"Site"},
+      {"@type":["BlogPosting","CreativeWork"],"datePublished":"2026-01-02T00:00:00Z",
+       "author":{"@type":"Person","name":"Grace Hopper"}}]}`));
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual(['2026-01-02T00:00:00.000Z', null, 'Grace Hopper']);
+  });
+
+  it('reads an entity-escaped block, and takes the first name of an author array', async () => {
+    serveOne(ldPage(`{&quot;@type&quot;:&quot;NewsArticle&quot;,&quot;datePublished&quot;:&quot;2026-02-02&quot;,
+      &quot;author&quot;:[{&quot;@type&quot;:&quot;Person&quot;,&quot;name&quot;:&quot;First Writer&quot;},
+      {&quot;@type&quot;:&quot;Person&quot;,&quot;name&quot;:&quot;Second Writer&quot;}]}`));
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual(['2026-02-02T00:00:00.000Z', null, 'First Writer']);
+  });
+
+  it('drops a date it cannot parse rather than passing it through', async () => {
+    serveOne(ldPage(`{"@type":"Article","datePublished":"yesterday","dateModified":"0000-00-00","author":42}`));
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual([null, null, null]);
+  });
+
+  it('writes nulls for a page whose JSON-LD declares no Article', async () => {
+    serveOne(ldPage(`{"@type":"WebPage","datePublished":"2026-05-05","author":"Someone Else"}`));
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual([null, null, null]);
+  });
+
+  it('skips a malformed block without crashing, and still reads the good one after it', async () => {
+    serveOne(`<html><head><title>Post</title>
+      <script type="application/ld+json">{ this is not json at all </script>
+      <script type="application/ld+json">{"@type":"Article","datePublished":"2026-04-04","author":"Alan Turing"}</script>
+      </head><body><p>Body copy.</p></body></html>`);
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual(['2026-04-04T00:00:00.000Z', null, 'Alan Turing']);
+  });
+
+  it('takes the FIRST Article when a page carries several (its own, then recirculation)', async () => {
+    serveOne(ldPage(`[{"@type":"Article","datePublished":"2026-06-06","author":"This Page"},
+      {"@type":"Article","datePublished":"2020-01-01","author":"Related Post"}]`));
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual(['2026-06-06T00:00:00.000Z', null, 'This Page']);
+  });
+
+  it('writes nulls for a page with no JSON-LD at all', async () => {
+    serveOne('<html><head><title>Plain</title></head><body><p>Body copy.</p></body></html>');
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual([null, null, null]);
   });
 });

@@ -14,6 +14,7 @@
 
 import type { AgentDeps } from './deps.js';
 import { BYPASS_HEADER, BYPASS_RESOURCE } from './robotstxt.js';
+import { decodeEntities } from './rules.js';
 import { VERSION } from './version.js';
 
 const USER_AGENT = `seo-agent/${VERSION} (self-audit; +https://github.com/citeworthyio/seo-agent)`;
@@ -177,6 +178,14 @@ export type PageSnapshot = {
   text: string | null;
   /** Words in the FULL collapsed text, counted BEFORE the cap — so a long page's count is honest. */
   wordCount: number;
+  /**
+   * Article JSON-LD's own dates and byline (see `articleMeta`). Normalized ISO
+   * or null — never a passed-through string we could not parse as a date, and
+   * null on every page that declares no Article node.
+   */
+  datePublished: string | null;
+  dateModified: string | null;
+  author: string | null;
 };
 
 /**
@@ -411,6 +420,122 @@ export function dedupeAndCap(entries: SitemapEntry[], max: number): { entries: S
   return { entries: truncated ? out.slice(0, max) : out, truncated };
 }
 
+// --- Article JSON-LD: dates and byline ---------------------------------------
+/**
+ * WHY THIS IS A REAL PARSE AND `jsonldTypes` IS NOT. The @type scrape below is
+ * a regex because it only ever needs the SET of type names, and even a broken
+ * block still yields its own. Dates and a byline are different: they are values
+ * we publish (the managed feed prints them), so they have to come out of the
+ * node they actually belong to — not from whichever `"datePublished"` appears
+ * first in the document, which on a listing page belongs to some other article.
+ *
+ * Defensive by construction, because the input is a stranger's page: a block
+ * that is not JSON, a top-level array, an `@graph` of twenty nodes, several
+ * script blocks, entity-escaped JSON, an `@type` that is itself an array. Every
+ * one exists on real sites and none may throw — a malformed block is skipped,
+ * because the page's OTHER block may be the one holding the article.
+ */
+const ARTICLE_TYPES = new Set([
+  'article', 'blogposting', 'newsarticle', 'techarticle', 'scholarlyarticle',
+  'report', 'advertisercontentarticle', 'socialmediaposting', 'liveblogposting',
+]);
+// Caps. MAX_JSONLD_HTML bounds the scan (a huge page must not become a huge
+// regex walk), MAX_LD_NODES the @graph fan-out, MAX_LD_DEPTH the recursion —
+// LD can self-nest, and an author node can point at itself.
+const MAX_JSONLD_HTML = 2_000_000;
+const MAX_LD_NODES = 200;
+const MAX_LD_DEPTH = 5;
+
+/** Every JSON-LD object in the document, flattened. */
+function jsonLdNodes(html: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const blocks = String(html ?? '')
+    .slice(0, MAX_JSONLD_HTML)
+    .matchAll(/<script\b[^>]*\btype\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi);
+  for (const block of blocks) {
+    let parsed: unknown;
+    try {
+      // A JSON-LD block is character data: `&amp;` inside it is literal, but
+      // some CMSs escape it anyway. Raw first — decoding a valid block could
+      // corrupt a legitimate `&` inside a URL.
+      try { parsed = JSON.parse(block[1]); } catch { parsed = JSON.parse(decodeEntities(block[1])); }
+    } catch { continue; }
+    pushLdNode(parsed, out, 0);
+    if (out.length >= MAX_LD_NODES) break; // a page with 200 LD nodes has told us enough
+  }
+  return out;
+}
+
+/** Walk arrays and `@graph` into a flat node list. */
+function pushLdNode(value: unknown, out: Record<string, unknown>[], depth: number): void {
+  if (depth > MAX_LD_DEPTH || out.length >= MAX_LD_NODES) return;
+  if (Array.isArray(value)) {
+    for (const v of value) pushLdNode(v, out, depth + 1);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  const node = value as Record<string, unknown>;
+  out.push(node);
+  if ('@graph' in node) pushLdNode(node['@graph'], out, depth + 1);
+}
+
+/** `@type` as a lowercase list — it is legally a string OR an array. */
+function ldTypes(node: Record<string, unknown>): string[] {
+  const t = node['@type'] ?? node.type;
+  return (Array.isArray(t) ? t : [t]).filter((x): x is string => typeof x === 'string').map((x) => x.toLowerCase());
+}
+
+/**
+ * A declared date as normalized ISO, or null. Anything `Date` cannot parse —
+ * "yesterday", "0000-00-00", a CMS placeholder — is DROPPED, not passed
+ * through: a null downstream is an entry we omit, a garbage string is an entry
+ * we publish a lie in. Length-capped so a megabyte string never reaches `Date`.
+ */
+function normalizeLdDate(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 100) return null;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+/** The first author NAME an `author` value yields: a string, a node with `.name`, or an array of either. */
+function ldAuthorName(value: unknown, depth = 0): string | null {
+  if (depth > MAX_LD_DEPTH) return null;
+  if (typeof value === 'string') return value.trim().slice(0, 200) || null;
+  if (Array.isArray(value)) {
+    for (const v of value) {
+      const name = ldAuthorName(v, depth + 1);
+      if (name) return name;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') return ldAuthorName((value as Record<string, unknown>).name, depth + 1);
+  return null;
+}
+
+/** Article JSON-LD's own dates and byline. All three are null when the page declares none. */
+export type ArticleMeta = { datePublished: string | null; dateModified: string | null; author: string | null };
+
+/**
+ * FIRST Article-typed node wins. A page carrying several (its article plus a
+ * "related posts" list) has exactly one subject, and document order is the only
+ * signal for which — the page's own article is emitted before its recirculation
+ * markup on every CMS we have seen. Non-Article pages give all nulls.
+ */
+export function articleMeta(html: string): ArticleMeta {
+  for (const node of jsonLdNodes(html)) {
+    if (!ldTypes(node).some((t) => ARTICLE_TYPES.has(t))) continue;
+    return {
+      datePublished: normalizeLdDate(node.datePublished),
+      dateModified: normalizeLdDate(node.dateModified),
+      author: ldAuthorName(node.author),
+    };
+  }
+  return { datePublished: null, dateModified: null, author: null };
+}
+
 /**
  * One fetched page: the snapshot, plus (when `collectLinks`) the same-origin
  * followable links found on it and the Location of a redirect. The link fields
@@ -434,6 +559,9 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
     error: null,
     text: null,
     wordCount: 0,
+    datePublished: null,
+    dateModified: null,
+    author: null,
   };
 
   const links: string[] = [];
@@ -523,6 +651,11 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
       snap.text = body.text;
       snap.wordCount = body.wordCount;
       snap.jsonldTypes = [...new Set([...jsonldRaw.matchAll(/"@type"\s*:\s*"([^"]+)"/g)].map((m) => m[1]))];
+      // Dates and byline come from a real parse of the SAME buffered HTML.
+      const meta = articleMeta(html);
+      snap.datePublished = meta.datePublished;
+      snap.dateModified = meta.dateModified;
+      snap.author = meta.author;
       if (collectLinks && !pageNofollow) {
         for (const href of scratchLinks) {
           const url = normalizeLink(href, entry.loc, entry.loc);
@@ -683,8 +816,8 @@ export async function runCrawl(
   const fetchedAt = new Date().toISOString();
   const insert = deps.db.prepare(
     `INSERT INTO page_snapshots
-     (run_id, path, status, title, description, canonical, og_image, og_type, jsonld_types, noindex, lastmod, error, fetched_at, text, word_count)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (run_id, path, status, title, description, canonical, og_image, og_type, jsonld_types, noindex, lastmod, error, fetched_at, text, word_count, date_published, date_modified, author)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   // Chunk the batch — one DB.batch per SNAPSHOT_BATCH_SIZE statements (repo
   // convention; a single unbounded batch can exceed D1's per-batch limit).
@@ -706,7 +839,10 @@ export async function runCrawl(
           s.error,
           fetchedAt,
           s.text,
-          s.wordCount
+          s.wordCount,
+          s.datePublished,
+          s.dateModified,
+          s.author
         )
       )
     );
