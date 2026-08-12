@@ -228,6 +228,39 @@ describe('buildAtomFeed — item selection', () => {
     ]);
   });
 
+  // The predicate is rules.ts's own, and an INFERRED section is narrowed to
+  // pages shaped like the ones that taught us the section. Before 2026-08-12
+  // this file applied a plain startsWith and listed the section index, its
+  // pagination, its tag pages and a stray '/news/rss.xml' loc as articles.
+  it('an INFERRED section excludes its index, pagination, tag pages and files', () => {
+    const pages = [
+      article({ path: '/news/one', jsonldTypes: ['Article'] }),
+      article({ path: '/news/two', jsonldTypes: ['Article'] }),
+      article({ path: '/news/three' }), // a real sibling: same depth, no extension
+      article({ path: '/news/' }), // the section index
+      article({ path: '/news/page/2' }), // pagination: deeper than any declaring page
+      article({ path: '/news/tags/x' }), // a tag index, same shape as pagination
+      article({ path: '/news/rss.xml' }), // a non-HTML loc, snapshotted in sitemap mode
+    ];
+    const out = buildAtomFeed(pages, { ...config, articlePathPrefix: '' });
+    expect(ids(out)).toEqual([
+      'https://example.com/news/one',
+      'https://example.com/news/two',
+      'https://example.com/news/three',
+    ]);
+  });
+
+  // The other half of the same predicate: the operator's word is a plain
+  // startsWith and always has been. Narrowing it here would silently drop a
+  // site whose articles genuinely live at '/blog/2026/03/post'.
+  it('a CONFIGURED prefix keeps the plain startsWith, depth and all', () => {
+    const out = buildAtomFeed(
+      [article({ path: '/blog/2026/03/deep' }), article({ path: '/blog/flat' })],
+      config, // articlePathPrefix: '/blog/'
+    );
+    expect(ids(out)).toEqual(['https://example.com/blog/2026/03/deep', 'https://example.com/blog/flat']);
+  });
+
   it('a CONFIGURED prefix wins over a cluster the crawl would have inferred', () => {
     const pages = [
       article({ path: '/news/one', jsonldTypes: ['Article'] }),
@@ -413,12 +446,19 @@ function fakeKv(initial: Record<string, string> = {}) {
 }
 
 /** An origin fetcher answering /feed.xml with one canned response, recording the request. */
-function fakeOrigin(res: { status: number; body: string } | { throws: true }) {
-  const calls: { url: string; headers: Record<string, string> }[] = [];
+function fakeOrigin(res: { status: number; body: string; type?: string; location?: string } | { throws: true }) {
+  const calls: { url: string; headers: Record<string, string>; redirect: string | undefined }[] = [];
   const originFetch = (async (url: any, init: any) => {
-    calls.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> });
+    calls.push({
+      url: String(url),
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      redirect: init?.redirect,
+    });
     if ('throws' in res) throw new Error('connect ECONNREFUSED');
-    return new Response(res.body, { status: res.status });
+    const headers: Record<string, string> = {};
+    if (res.type) headers['content-type'] = res.type;
+    if (res.location) headers.location = res.location;
+    return new Response(res.body, { status: res.status, headers });
   }) as unknown as typeof fetch;
   return { calls, originFetch };
 }
@@ -478,6 +518,67 @@ describe('feedProposalBlockedReason — origin wins', () => {
   it('does NOT block on a 200 HTML page — a SPA catch-all is not a feed', async () => {
     const origin = fakeOrigin({ status: 200, body: '<!doctype html><html><body>Page not found</body></html>' });
     expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toBeNull();
+  });
+
+  it('BLOCKS on an RSS 1.0 feed, whose root element is <rdf:RDF>', async () => {
+    const origin = fakeOrigin({
+      status: 200,
+      body: `<?xml version="1.0"?>\n<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/"><channel/></rdf:RDF>`,
+    });
+    expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toMatch(/already publishes a feed/);
+  });
+
+  // RDF is a general format; only the RSS 1.0 namespace makes one a feed.
+  it('does NOT block on an <rdf:RDF> document that is not RSS 1.0', async () => {
+    const origin = fakeOrigin({
+      status: 200,
+      body: `<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><foaf:Person/></rdf:RDF>`,
+    });
+    expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toBeNull();
+  });
+
+  it('BLOCKS on a JSON Feed, which has no root element to read', async () => {
+    const origin = fakeOrigin({
+      status: 200,
+      type: 'application/json',
+      body: '{"version":"https://jsonfeed.org/version/1.1","title":"Example","items":[]}',
+    });
+    expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toMatch(/already publishes a feed/);
+  });
+
+  // Some feeds arrive unreadable as text (compressed, or a body we truncate
+  // past); a declared feed content type is the server saying what it serves.
+  it('BLOCKS on a declared feed content type even when the body reads as nothing', async () => {
+    const origin = fakeOrigin({ status: 200, type: 'application/atom+xml; charset=utf-8', body: '' });
+    expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toMatch(/already publishes a feed/);
+  });
+
+  // The expensive direction: a false positive BLOCKS the resource, and in a
+  // host that hands the feed back that means DELETING a published feed. Custom
+  // elements named after feeds are ordinary markup in a modern shell.
+  it('does NOT block on an HTML shell containing <feed-widget> and <rss-icon>', async () => {
+    const origin = fakeOrigin({
+      status: 200,
+      type: 'text/html; charset=utf-8',
+      body: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Example</title>
+<link rel="preload" href="/assets/app.js" as="script"></head>
+<body><div id="root">
+  <nav><rss-icon aria-hidden="true"></rss-icon><a href="/blog">Blog</a></nav>
+  <feed-widget source="/api/posts" limit="5"></feed-widget>
+</div><script src="/assets/app.js" type="module"></script></body></html>`,
+    });
+    expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toBeNull();
+  });
+
+  // A hop is a different URL: following one walks this fetch past a host's SSRF
+  // gate, and whatever answers is not the file served from this path.
+  it('does NOT follow a redirect, and treats one as "we couldn’t read it"', async () => {
+    const origin = fakeOrigin({ status: 301, body: '', location: 'https://elsewhere.example/feed.xml' });
+    expect(await feedProposalBlockedReason({ config, originFetch: origin.originFetch } as any)).toMatch(
+      /couldn’t read your \/feed\.xml \(HTTP 301\)/,
+    );
+    expect(origin.calls[0].redirect).toBe('manual');
   });
 
   it('does NOT block on a 404 — that is the site we are here for', async () => {

@@ -32,7 +32,7 @@ import { originReadOrigin } from './config.js';
 import { fixedResourceSpec, readResource, RESOURCE_MAX_CHARS } from './overrides.js';
 import { ARTICLE_TYPES } from './crawl.js';
 import { oneLine } from './llmstxt.js';
-import { decodeEntities, inferredArticlePrefix } from './rules.js';
+import { articleSection, decodeEntities } from './rules.js';
 import { BYPASS_HEADER, BYPASS_RESOURCE } from './robotstxt.js';
 import { publishablePath, xmlEscape, W3C_DATE } from './sitemap.js';
 import { VERSION } from './version.js';
@@ -123,8 +123,9 @@ const typeList = (types: FeedPage['jsonldTypes']): string[] =>
  *
  * THE ITEM CONTRACT, in one place because three phases depend on it agreeing:
  * a 200, not noindexed, no error, article-shaped (its JSON-LD declares an
- * ARTICLE_TYPES member, OR it sits under the configured article prefix — else
- * the one inferred from the crawl, exactly as the rules infer it), and carrying
+ * ARTICLE_TYPES member, OR rules.ts's `articleSection` predicate admits it —
+ * the operator's prefix as a plain startsWith, an inferred one narrowed to
+ * pages shaped like the ones that taught us the section), and carrying
  * at least one trustworthy date. Newest first, capped at FEED_MAX_ENTRIES.
  */
 export function buildAtomFeed(pages: FeedPage[], config: FeedConfig): string {
@@ -140,20 +141,25 @@ export function buildAtomFeed(pages: FeedPage[], config: FeedConfig): string {
     usable.push(p);
   }
 
-  // A CONFIGURED prefix always wins, and the inference is the rules module's —
-  // one definition of "this site's article section", so a page in the feed and
-  // a finding about the same page can never disagree about what it is.
-  const prefix =
-    config.articlePathPrefix ||
-    // Inferred over EVERY row, exactly as runRules does — a section's identity
+  // A CONFIGURED prefix always wins, and the membership test is the rules
+  // module's own — one definition of "this site's article section", so a page
+  // in the feed and a finding about the same page can never disagree about
+  // what it is. That claim was FALSE until 2026-08-12: this file applied a
+  // plain startsWith to the INFERRED prefix, which rules.ts deliberately
+  // narrows, so the section index, its pagination, its tag pages and even a
+  // '/blog/rss.xml' loc were listed as articles. It calls the predicate now.
+  const { inArticleSection } = articleSection(
+    // Judged over EVERY row, exactly as runRules does — a section's identity
     // must not depend on which of its pages happened to 200 on this run.
-    inferredArticlePrefix(pages.map((p) => ({ path: p.path, jsonldTypes: typeList(p.jsonldTypes).includes('article') ? ['Article'] : [] })));
+    pages.map((p) => ({ path: p.path, jsonldTypes: typeList(p.jsonldTypes).includes('article') ? ['Article'] : [] })),
+    config.articlePathPrefix,
+  );
 
   type Entry = { xml: string; ms: number; iso: string };
   const entries: Entry[] = [];
   for (const p of usable) {
     const declared = typeList(p.jsonldTypes).some((t) => ARTICLE_TYPES.has(t));
-    if (!declared && !(prefix && p.path.startsWith(prefix))) continue;
+    if (!declared && !inArticleSection(p.path)) continue;
     // Rule 3, and the only place it lives: published-else-modified-else-observed,
     // and no entry at all when the page told us nothing.
     const published = atomDate(p.datePublished);
@@ -255,6 +261,55 @@ const AGENT_UA = `seo-agent/${VERSION} (aeo-audit; +https://github.com/citeworth
 /** How much of the origin's answer we need to tell a feed from an HTML page. */
 const SNIFF_CHARS = 4000;
 
+/** Feed content types, as an independent positive signal. */
+const FEED_CONTENT_TYPE = /^application\/(?:atom\+xml|rss\+xml|rdf\+xml|feed\+json)$/;
+/** JSON Feed's own self-identification — the spec's required `version` URL. */
+const JSON_FEED_VERSION = 'https://jsonfeed.org/version/';
+/** RSS 1.0's namespace, without which an `<rdf:RDF>` root is some other RDF document. */
+const RSS_1_0_NS = 'http://purl.org/rss/1.0/';
+
+/**
+ * Is this response a feed? Answered on the ROOT ELEMENT, never on a substring.
+ *
+ * The old check was `/<(?:feed|rss)\b/i` anywhere in the sniffed head, and it
+ * was wrong in both directions (fresh-eyes audit, 2026-08-12):
+ *
+ *  - FALSE NEGATIVE. It knew Atom and RSS 2.0 only. An RSS 1.0 document is
+ *    rooted at `<rdf:RDF>` and a JSON Feed has no angle bracket at all, so a
+ *    site publishing either read as "no feed" and we would have shadowed a
+ *    working one at the edge.
+ *  - FALSE POSITIVE, the expensive direction. `<feed-widget>` and `<rss-icon>`
+ *    are ordinary custom elements in a modern HTML shell, and matching one
+ *    blocks the resource — which downstream (the cloud's hand-back) means
+ *    DELETING a published feed. So the root element is the only place we look:
+ *    markup in the body cannot speak for the document.
+ *
+ * The content type is an independent positive: a server that declares
+ * application/atom+xml is telling us what it serves, and some feeds are gzipped
+ * or otherwise unreadable as text by the time we sniff them.
+ */
+export function looksLikeFeed(body: string, contentType?: string | null): boolean {
+  const type = (contentType ?? '').split(';')[0].trim().toLowerCase();
+  if (FEED_CONTENT_TYPE.test(type)) return true;
+  // Strip a BOM, then whitespace, XML declarations / processing instructions
+  // (a stylesheet PI above the root is common on feeds), comments and a
+  // doctype, until the first real tag — that tag is the root element.
+  let head = body.replace(/^\uFEFF/, '');
+  for (;;) {
+    const next = head.replace(/^\s+/, '').replace(/^<\?[\s\S]*?\?>/, '').replace(/^<!--[\s\S]*?-->/, '').replace(/^<!DOCTYPE[^>]*>/i, '');
+    if (next === head) break;
+    head = next;
+  }
+  const root = /^<([A-Za-z_][\w.:-]*)/.exec(head)?.[1]?.toLowerCase();
+  if (root === 'feed' || root === 'rss') return true;
+  // RDF is a general format; only the RSS 1.0 namespace makes it a feed.
+  if (root === 'rdf:rdf' || root === 'rdf') return body.includes(RSS_1_0_NS);
+  // JSON Feed: no root element to read, so the format's own version URL is the
+  // identification the spec provides.
+  if (!root && (type === 'application/json' || /^\s*\{/.test(head))) return body.includes(JSON_FEED_VERSION);
+  return false;
+}
+
 /**
  * ORIGIN WINS, enforced. Why a site may NOT have a managed feed, or null.
  *
@@ -265,13 +320,17 @@ const SNIFF_CHARS = 4000;
  *  - THE BYPASS HEADER IS MANDATORY. Without it a site already serving OUR feed
  *    would answer this fetch with our own bytes, we would call it the origin's
  *    feed, and the resource would be blocked forever after the first publish.
- *  - THE SNIFF IS ON THE BODY, not the content type: feeds are served as
+ *  - THE SNIFF READS THE BODY'S ROOT ELEMENT FIRST, because feeds are served as
  *    text/xml, application/xml, application/atom+xml and (often) text/html by
  *    misconfigured CDNs, while a SPA catch-all answering /feed.xml with 200 HTML
- *    is the single most common shape here and is NOT a feed.
- *  - UNREADABLE IS NOT ABSENT. A 403, a 5xx or a network error means we could
- *    not see the origin's feed, not that it has none — publishing over it would
- *    shadow a working feed at the edge. Same fail-closed stance robots.txt takes.
+ *    is the single most common shape here and is NOT a feed. A declared feed
+ *    content type counts as an independent positive; see `looksLikeFeed`.
+ *  - UNREADABLE IS NOT ABSENT. A 403, a 5xx, a REDIRECT or a network error
+ *    means we could not see the origin's feed, not that it has none —
+ *    publishing over it would shadow a working feed at the edge. Same
+ *    fail-closed stance robots.txt takes. Redirects are NOT followed: a hop is
+ *    a different URL, following one would let a redirect walk this fetch past a
+ *    host's SSRF gate, and a /feed.xml that redirects is not a file we read.
  *
  * Exported so a host can gate a button on the same answer the POST enforces.
  */
@@ -282,24 +341,28 @@ export async function feedProposalBlockedReason(
   const url = `${originReadOrigin(deps.config)}/feed.xml`;
   let status = 0;
   let body = '';
+  let contentType: string | null = null;
   try {
     const res = await originFetch(url, {
       headers: { 'user-agent': AGENT_UA, accept: '*/*', [BYPASS_HEADER]: BYPASS_RESOURCE },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      redirect: 'follow',
+      // Manual, not 'follow': a hop leaves the URL a host's SSRF gate approved,
+      // and the answer at the other end is not this path's file anyway.
+      redirect: 'manual',
     });
     status = res.status;
+    contentType = res.headers.get('content-type');
     body = (await res.text()).slice(0, SNIFF_CHARS);
   } catch {
     return 'we couldn’t reach your site to check whether it already publishes a feed — try again once the origin responds.';
   }
   if (status === 404 || status === 410) return null; // no feed there: ours may serve
   if (status !== 200) {
+    // A 3xx lands here too, and honestly: we did not read the file. Whatever is
+    // at the other end of the hop, it isn't served from this path.
     return `we couldn’t read your /feed.xml (HTTP ${status}) — we won’t publish over a file we couldn’t see. Fix access and try again.`;
   }
-  // `<feed` / `<rss` anywhere in the sniffed head, because a feed may open with
-  // an XML declaration, a stylesheet PI, a comment or a BOM.
-  if (/<(?:feed|rss)\b/i.test(body)) {
+  if (looksLikeFeed(body, contentType)) {
     return 'your site already publishes a feed at /feed.xml — we won’t publish one over it. Managed feeds are only for sites that have none.';
   }
   return null; // a 200 that isn't a feed is a catch-all page, not a feed

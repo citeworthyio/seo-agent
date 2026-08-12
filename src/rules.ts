@@ -178,6 +178,56 @@ export function inferredArticlePrefix(
   return best;
 }
 
+/** What `articleSection` answers: the section it settled on, and the test for membership. */
+export type ArticleSection = { prefix: string | null; inArticleSection: (path: string) => boolean };
+
+/**
+ * "Is this page in the site's article section?" — the ONE definition.
+ *
+ * The operator's word when given, the crawl's own clustering when not (see
+ * inferredArticlePrefix). Computed once over EVERY row so a section's identity
+ * never depends on which of its pages happened to 200 on a given run.
+ *
+ * INFERRED MODE ONLY ADMITS PAGES SHAPED LIKE THE DECLARING ONES (fresh-eyes
+ * audit, 2026-08-11). A configured prefix is the operator's word and keeps the
+ * plain startsWith the config has always meant. An INFERRED section has only
+ * the declaring pages' own shape to stand on, and plain startsWith admitted
+ * the section index itself ('/blog/' is a CollectionPage, not an Article),
+ * pagination ('/blog/page/2'), tag indexes ('/blog/tags/x') and — in sitemap
+ * mode, where non-HTML locs are snapshotted too — even '/blog/rss.xml'. So an
+ * inferred check additionally requires: same path DEPTH as at least one
+ * declaring Article page under the section, no file extension, and not the
+ * section index. Depth is the cheapest honest proxy for "looks like the
+ * articles that taught us the section".
+ *
+ * Exported because two callers depend on this agreeing: runRules, which raises
+ * a finding about a page in the section, and feed.ts, which lists one. A second
+ * copy of this rule is a feed and a finding disagreeing about what a page is.
+ */
+export function articleSection(
+  snapshots: (Pick<PageSnapshot, 'path'> & Partial<Pick<PageSnapshot, 'jsonldTypes'>>)[],
+  configuredPrefix?: string | null,
+): ArticleSection {
+  const configured = configuredPrefix || '';
+  const prefix = configured || inferredArticlePrefix(snapshots);
+  const articleDepths = new Set<number>();
+  if (!configured && prefix) {
+    for (const s of snapshots) {
+      if (!s.path.startsWith(prefix)) continue;
+      if (!(s.jsonldTypes ?? []).includes('Article')) continue;
+      articleDepths.add(s.path.split('/').filter(Boolean).length);
+    }
+  }
+  const inArticleSection = (path: string): boolean => {
+    if (!prefix || !path.startsWith(prefix)) return false;
+    if (configured) return true; // configured: the operator's plain startsWith
+    if (path === prefix) return false; // the section index is not an article
+    if (/\.[A-Za-z0-9]+$/.test(path)) return false; // a feed/file is not an article
+    return articleDepths.has(path.split('/').filter(Boolean).length);
+  };
+  return { prefix, inArticleSection };
+}
+
 export async function runRules(
   deps: Pick<AgentDeps, 'db' | 'config'>,
   runId: number,
@@ -199,36 +249,10 @@ export async function runRules(
 
   const titleGroups = new Map<string, string[]>();
 
-  // The article section: the operator's word when given, the crawl's own
-  // clustering when not (see inferredArticlePrefix). Computed once, before the
-  // loop, so every page is judged against the same section.
-  const articlePrefix = cfg.articlePathPrefix || inferredArticlePrefix(snapshots);
-  // INFERRED MODE ONLY FLAGS PAGES SHAPED LIKE THE DECLARING ONES (fresh-eyes
-  // audit, 2026-08-11). A configured prefix is the operator's word and keeps
-  // the plain startsWith the config has always meant. An INFERRED section has
-  // only the declaring pages' own shape to stand on, and plain startsWith
-  // flagged the section index itself ('/blog/' is a CollectionPage, not an
-  // Article), pagination ('/blog/page/2'), tag indexes ('/blog/tags/x') and —
-  // in sitemap mode, where non-HTML locs are snapshotted too — even
-  // '/blog/rss.xml'. So an inferred check additionally requires: same path
-  // DEPTH as at least one declaring Article page under the section, no file
-  // extension, and not the section index. Depth is the cheapest honest proxy
-  // for "looks like the articles that taught us the section".
-  const articleDepths = new Set<number>();
-  if (!cfg.articlePathPrefix && articlePrefix) {
-    for (const s of snapshots) {
-      if (!s.path.startsWith(articlePrefix)) continue;
-      if (!(s.jsonldTypes ?? []).includes('Article')) continue;
-      articleDepths.add(s.path.split('/').filter(Boolean).length);
-    }
-  }
-  const inArticleSection = (path: string): boolean => {
-    if (!articlePrefix || !path.startsWith(articlePrefix)) return false;
-    if (cfg.articlePathPrefix) return true; // configured: the operator's plain startsWith
-    if (path === articlePrefix) return false; // the section index is not an article
-    if (/\.[A-Za-z0-9]+$/.test(path)) return false; // a feed/file is not an article
-    return articleDepths.has(path.split('/').filter(Boolean).length);
-  };
+  // The article section, from the one shared definition above — the same
+  // answer feed.ts lists on. Computed once, before the loop, so every page is
+  // judged against the same section.
+  const { prefix: articlePrefix, inArticleSection } = articleSection(snapshots, cfg.articlePathPrefix);
 
   for (const s of snapshots) {
     if (s.status === 0 || s.status >= 400) {

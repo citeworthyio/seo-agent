@@ -15,6 +15,9 @@
 import type { AgentDeps } from './deps.js';
 import { BYPASS_HEADER, BYPASS_RESOURCE } from './robotstxt.js';
 import { decodeEntities } from './rules.js';
+// The one date grammar. Declared in sitemap.ts, where it first had to gate a
+// stranger's <lastmod>; a declared JSON-LD date is the same problem.
+import { W3C_DATE } from './sitemap.js';
 import { VERSION } from './version.js';
 
 const USER_AGENT = `seo-agent/${VERSION} (self-audit; +https://github.com/citeworthyio/seo-agent)`;
@@ -488,15 +491,24 @@ function ldTypes(node: Record<string, unknown>): string[] {
 }
 
 /**
- * A declared date as normalized ISO, or null. Anything `Date` cannot parse —
- * "yesterday", "0000-00-00", a CMS placeholder — is DROPPED, not passed
- * through: a null downstream is an entry we omit, a garbage string is an entry
- * we publish a lie in. Length-capped so a megabyte string never reaches `Date`.
+ * A declared date as normalized ISO, or null. Anything that isn't a W3C
+ * datetime — "yesterday", "0000-00-00", a CMS placeholder — is DROPPED, not
+ * passed through: a null downstream is an entry we omit, a garbage string is an
+ * entry we publish a lie in. Length-capped so a megabyte string never reaches
+ * `Date`.
+ *
+ * W3C_DATE GATES FIRST, and that is the whole point (fresh-eyes audit,
+ * 2026-08-12). A bare `Date.parse` is happy to invent an answer: "2024" and
+ * "March 5, 2020" both parse, and this stored the invention as a confident ISO
+ * instant — which then sailed straight past feed.ts's `atomDate`, whose own
+ * W3C_DATE gate exists precisely to stop that, because by then the value LOOKED
+ * like a real timestamp. Same grammar, applied at the point of capture.
  */
 function normalizeLdDate(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const raw = value.trim();
   if (!raw || raw.length > 100) return null;
+  if (!W3C_DATE.test(raw)) return null;
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) return null;
   return new Date(ms).toISOString();

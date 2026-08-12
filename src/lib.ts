@@ -41,7 +41,14 @@ export { startRun, claimRun, runPipeline, statusData } from './actions.js';
 // `extractBodyText` / `MAX_SNAPSHOT_TEXT` are exported for hosts that want the
 // same JS-free body-text reading the crawl stores (see PageSnapshot.text).
 export { runCrawl, prunePageSnapshots, extractBodyText, MAX_SNAPSHOT_TEXT } from './crawl.js';
-export { inferredArticlePrefix, runRules, discoveryFindings } from './rules.js';
+// `articleSection` is the ONE answer to "is this page in the article section",
+// and it is public because a host that lists, counts or labels article pages
+// must ask it rather than re-deriving a startsWith: an INFERRED section is
+// deliberately narrower than its prefix (not the index, not pagination, not tag
+// pages, no files), and a second copy of that rule is a host and a finding
+// disagreeing about what a page is.
+export { articleSection, inferredArticlePrefix, runRules, discoveryFindings } from './rules.js';
+export type { ArticleSection } from './rules.js';
 export { aeoChecks } from './aeo.js';
 export { ingestGsc } from './gsc.js';
 export { impactFindings } from './impact.js';
@@ -115,7 +122,10 @@ export type { SitemapPage, SitemapConfig } from './sitemap.js';
 // wins, asked of the origin itself). Approving publishes `resource:/feed.xml`,
 // which the site's injector serves. An entry with no trustworthy date is
 // omitted rather than stamped with today — see the header of feed.ts.
-export { buildAtomFeed, generateFeed, createFeedProposal, feedProposalBlockedReason, FEED_MAX_ENTRIES } from './feed.js';
+// `looksLikeFeed` is public so a host gating its own "publish a feed" button
+// answers with THIS detector — root element plus content type — rather than a
+// substring match that a `<feed-widget>` in an HTML shell can trip.
+export { buildAtomFeed, generateFeed, createFeedProposal, feedProposalBlockedReason, looksLikeFeed, FEED_MAX_ENTRIES } from './feed.js';
 export type { FeedPage, FeedConfig } from './feed.js';
 
 // robots.txt — append an explicit AI-crawler policy to the origin's own file

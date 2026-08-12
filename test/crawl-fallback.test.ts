@@ -462,6 +462,16 @@ describe('runCrawl article JSON-LD', () => {
     expect(articleBinds(rows[0])).toEqual([null, null, null]);
   });
 
+  // A LENIENT parser answers both of these, and the invented instant used to be
+  // stored as a confident ISO string that feed.ts's own W3C_DATE gate could no
+  // longer tell apart from a real one. NULL is the designed answer.
+  it('drops a date a lenient parser would have invented an answer for', async () => {
+    serveOne(ldPage(`{"@type":"Article","datePublished":"2024","dateModified":"March 5, 2020","author":"A Writer"}`));
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(articleBinds(rows[0])).toEqual([null, null, 'A Writer']);
+  });
+
   it('writes nulls for a page whose JSON-LD declares no Article', async () => {
     serveOne(ldPage(`{"@type":"WebPage","datePublished":"2026-05-05","author":"Someone Else"}`));
     const { rows, deps } = recordingDeps();
