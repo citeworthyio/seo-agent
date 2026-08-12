@@ -110,6 +110,14 @@ export type { LlmsTxtPage, LlmsTxtConfig } from './llmstxt.js';
 export { buildSitemap, generateSitemap, createSitemapProposal, sitemapProposalBlockedReason, SITEMAP_MAX_ENTRIES } from './sitemap.js';
 export type { SitemapPage, SitemapConfig } from './sitemap.js';
 
+// feed.xml — an Atom feed of the site's dated article pages, built from the
+// latest crawl, offered ONLY to a site that doesn't already publish one (origin
+// wins, asked of the origin itself). Approving publishes `resource:/feed.xml`,
+// which the site's injector serves. An entry with no trustworthy date is
+// omitted rather than stamped with today — see the header of feed.ts.
+export { buildAtomFeed, generateFeed, createFeedProposal, feedProposalBlockedReason, FEED_MAX_ENTRIES } from './feed.js';
+export type { FeedPage, FeedConfig } from './feed.js';
+
 // robots.txt — append an explicit AI-crawler policy to the origin's own file
 // (or synthesize one when it has none) and propose it for approval. Approving
 // publishes `resource:/robots.txt`, which REPLACES the origin's response, so

@@ -53,7 +53,9 @@ export type LlmsTxtConfig = Pick<SiteConfig, 'siteUrl' | 'siteName' | 'siteDescr
  * and control characters — either would break the single-line list item this
  * lands in. Collapses all whitespace runs to single spaces and trims.
  */
-const oneLine = (s: string, max: number): string =>
+// Exported for feed.ts, whose XML has the same intolerance for a control
+// character inside a title.
+export const oneLine = (s: string, max: number): string =>
   s
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/\s+/g, ' ')

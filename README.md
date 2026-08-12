@@ -520,6 +520,31 @@ other resource override:
   publish. A managed sitemap therefore can't feed itself, can't resolve its own
   finding, and can't outlive the day your platform starts emitting one.
 
+### Managed Atom feeds
+
+The sitemap's sibling, for the surface most content sites lost when their CMS
+stopped generating one. A site that serves no feed at `/feed.xml` can have an
+Atom 1.0 feed built from the same crawl and served at the edge as a resource
+override:
+
+- `createFeedProposal()` builds the feed from the latest **successful** crawl and
+  parks it as a proposal on the `feed_xml` field. Approval writes
+  `resource:/feed.xml`, which the injector serves; reverting deletes the key and
+  hands the path back to your origin.
+- **Which pages are in it:** 200, not noindexed, and article-shaped — the page's
+  JSON-LD declares an Article type, or it sits under `ARTICLE_PATH_PREFIX` (or
+  the article section the crawl inferred). Newest first, capped at 50 entries.
+- **Origin wins, enforced.** `feedProposalBlockedReason()` asks your origin for
+  `/feed.xml` with `x-seo-agent-bypass: resource` — so it can never mistake our
+  own published feed for yours — and blocks the offer when the body is a real
+  feed (`<feed`/`<rss`). A 200 HTML catch-all is not a feed; a 403, 5xx or
+  network error blocks too, because "we couldn't see it" is not "you have none".
+- **No invented dates.** Atom makes `<updated>` mandatory per entry, which is why
+  most generators stamp today's date on a whole archive. This one uses the page's
+  own `datePublished`, else `dateModified`, else an observed sitemap `lastmod` —
+  and **omits** an article that has none. An article missing from your feed is a
+  page that should declare an Article JSON-LD `datePublished`.
+
 ### AI traffic telemetry
 
 Which AI engines actually read your site? GA-style analytics can never tell you —

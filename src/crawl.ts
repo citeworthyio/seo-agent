@@ -435,7 +435,9 @@ export function dedupeAndCap(entries: SitemapEntry[], max: number): { entries: S
  * one exists on real sites and none may throw — a malformed block is skipped,
  * because the page's OTHER block may be the one holding the article.
  */
-const ARTICLE_TYPES = new Set([
+// Lowercase, because `@type` casing is a CMS's business. Exported so feed.ts
+// selects feed items by exactly the family that made these dates worth storing.
+export const ARTICLE_TYPES = new Set([
   'article', 'blogposting', 'newsarticle', 'techarticle', 'scholarlyarticle',
   'report', 'advertisercontentarticle', 'socialmediaposting', 'liveblogposting',
 ]);

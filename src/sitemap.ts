@@ -66,15 +66,26 @@ export const SITEMAP_MAX_ENTRIES = 2000;
 const CLEAN_PATH = /^[^\s\\\u0000-\u001f\u007f]*$/;
 
 /**
+ * May this snapshot path become an absolute URL in a file we publish? Snapshot
+ * paths come from a URL's own pathname, so this is a tripwire rather than a
+ * parser: anything that isn't a plain root-relative path did not come from where
+ * we think it did, and does not belong in a file we publish. Shared with feed.ts,
+ * which publishes links of exactly the same kind.
+ */
+export function publishablePath(path: string): boolean {
+  return path.startsWith('/') && !path.includes('//') && !path.includes('..') && CLEAN_PATH.test(path);
+}
+
+/**
  * A `<lastmod>` we are willing to repeat. The value came off someone else's
  * sitemap, and the sitemaps protocol wants W3C Datetime; anything we can't
  * recognize is dropped rather than passed through, because an unparseable
  * lastmod invalidates the entry for some consumers and tells us nothing anyway.
  */
-const W3C_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
+export const W3C_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
 
 /** XML text escaping — the five predefined entities, ampersand first. */
-const xmlEscape = (s: string): string =>
+export const xmlEscape = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
 /**
@@ -95,10 +106,7 @@ export function buildSitemap(pages: SitemapPage[], config: SitemapConfig): strin
   const entries: string[] = [];
   for (const p of pages) {
     if (p.status !== 200 || p.noindex || p.error) continue;
-    // Paths come from a URL's own pathname, so this is a tripwire rather than a
-    // parser: anything that isn't a plain root-relative path did not come from
-    // where we think it did, and does not belong in a file we publish.
-    if (!p.path.startsWith('/') || p.path.includes('//') || p.path.includes('..') || !CLEAN_PATH.test(p.path)) continue;
+    if (!publishablePath(p.path)) continue;
     if (seen.has(p.path)) continue;
     seen.add(p.path);
     if (entries.length >= SITEMAP_MAX_ENTRIES) break;

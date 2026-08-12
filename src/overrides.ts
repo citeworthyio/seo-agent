@@ -385,6 +385,10 @@ export const RESOURCE_FIELDS = new Map<string, AnyResourceSpec>([
   // origin-wins gate lives in sitemap.ts (`sitemapProposalBlockedReason`),
   // because it is a question about what the crawl found, not about this keyspace.
   ['sitemap_xml', { path: '/sitemap.xml', contentType: 'application/xml; charset=utf-8' }],
+  // Only ever proposed for a site that does not already publish its own feed —
+  // the origin-wins gate lives in feed.ts (`feedProposalBlockedReason`), which
+  // asks the origin directly, because no crawl finding answers this one.
+  ['feed_xml', { path: '/feed.xml', contentType: 'application/atom+xml; charset=utf-8' }],
   ['md_twin', { pathFor: mdTwinPath, contentType: 'text/markdown; charset=utf-8' }],
 ]);
 
