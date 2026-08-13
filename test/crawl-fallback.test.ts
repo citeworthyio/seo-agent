@@ -119,6 +119,14 @@ function stubHtmlRewriter() {
                 });
               }
             }
+            // Document order is the whole contract here — the crawl keeps the
+            // FIRST feed alternate — so the stub hands them over in source
+            // order, which is what String.match(/g) gives.
+            if (selector === 'link[rel="alternate"]' && h.element) {
+              for (const tag of html.match(/<link\b[^>]*rel="alternate"[^>]*>/g) ?? []) {
+                h.element({ getAttribute: (name: string) => tag.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? null });
+              }
+            }
             if (selector === 'meta[name="robots"]' && h.element) {
               for (const tag of html.match(/<meta\b[^>]*name="robots"[^>]*>/g) ?? []) {
                 h.element({ getAttribute: (name: string) => tag.match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? null });
@@ -359,6 +367,25 @@ function recordingDeps() {
   };
 }
 
+/**
+ * The INSERT's bind order, so these tests can ask for a column BY NAME.
+ * They used to count backwards from the end of the array, which meant every
+ * new snapshot column silently re-aimed assertions at the wrong values (adding
+ * `feed_href` broke seven of them at once). A mismatch here is itself the
+ * signal that the INSERT changed shape.
+ */
+const SNAPSHOT_COLUMNS = [
+  'run_id', 'path', 'status', 'title', 'description', 'canonical', 'og_image', 'og_type',
+  'jsonld_types', 'noindex', 'lastmod', 'error', 'fetched_at', 'text', 'word_count',
+  'date_published', 'date_modified', 'author', 'feed_href',
+] as const;
+const bindOf = (row: unknown[], name: (typeof SNAPSHOT_COLUMNS)[number]) => {
+  // If this list and the INSERT ever disagree, say so here rather than letting
+  // every assertion below read a neighbouring column's value.
+  expect(row).toHaveLength(SNAPSHOT_COLUMNS.length);
+  return row[SNAPSHOT_COLUMNS.indexOf(name)];
+};
+
 describe('runCrawl body-text snapshot', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -373,8 +400,7 @@ describe('runCrawl body-text snapshot', () => {
     const { snapshots } = await runCrawl(deps, 1);
     expect(snapshots[0].text).toBe('How caching works Edge caches keep copies close to readers.');
     expect(snapshots[0].wordCount).toBe(10);
-    // text + word_count sit just before the three article columns, in INSERT order.
-    expect(rows[0].slice(-5, -3)).toEqual([snapshots[0].text, 10]);
+    expect([bindOf(rows[0], 'text'), bindOf(rows[0], 'word_count')]).toEqual([snapshots[0].text, 10]);
     expect(String(rows[0])).not.toContain('LEAKED');
   });
 
@@ -420,7 +446,8 @@ describe('runCrawl article JSON-LD', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   /** The three article binds, in INSERT order. */
-  const articleBinds = (row: unknown[]) => row.slice(-3);
+  const articleBinds = (row: unknown[]) =>
+    [bindOf(row, 'date_published'), bindOf(row, 'date_modified'), bindOf(row, 'author')];
 
   /** A page whose only ld+json block is `json` (given verbatim, so tests can malform it). */
   const ldPage = (json: string) =>
@@ -502,5 +529,87 @@ describe('runCrawl article JSON-LD', () => {
     const { rows, deps } = recordingDeps();
     await runCrawl(deps, 1);
     expect(articleBinds(rows[0])).toEqual([null, null, null]);
+  });
+});
+
+// --- advertised feed capture -------------------------------------------------
+// The crawl records the feed a page advertises, so the managed feed (and the
+// hand-back that retires it) can ask "does this site already have one?" of the
+// pages themselves rather than only of /feed.xml. Driven through runCrawl so
+// the selector, the first-wins guard and the snapshot field are all real; the
+// stub rewriter matches link tags anywhere in the document, so `serve` bodies
+// stand in for heads here.
+describe('runCrawl — the feed a page advertises', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const feedHrefs = async (site: Record<string, string>) => {
+    stubHtmlRewriter();
+    serve(site);
+    const { snapshots } = await runCrawl(fakeDeps(), 1);
+    return Object.fromEntries(snapshots.map((s) => [s.path, s.feedHref]));
+  };
+
+  it('captures a same-origin Atom advertisement as a path', async () => {
+    const got = await feedHrefs({ '/': '<link rel="alternate" type="application/atom+xml" href="/feed.xml">' });
+    expect(got['/']).toBe('/feed.xml');
+  });
+
+  it('is null when the page advertises no feed at all', async () => {
+    expect((await feedHrefs({ '/': '<p>no links here</p>' }))['/']).toBeNull();
+  });
+
+  it('keeps a cross-origin advertisement absolute', async () => {
+    const got = await feedHrefs({
+      '/': '<link rel="alternate" type="application/rss+xml" href="https://feeds.example.net/site.xml">',
+    });
+    expect(got['/']).toBe('https://feeds.example.net/site.xml');
+  });
+
+  it('keeps the FIRST feed link when a page advertises several', async () => {
+    const got = await feedHrefs({
+      '/': [
+        '<link rel="alternate" type="application/atom+xml" href="/atom.xml">',
+        '<link rel="alternate" type="application/rss+xml" href="/rss.xml">',
+        '<link rel="alternate" type="application/feed+json" href="/feed.json">',
+      ].join(''),
+    });
+    expect(got['/']).toBe('/atom.xml');
+  });
+
+  it('IGNORES non-feed alternates, and a later feed link still wins over them', async () => {
+    // The hreflang link comes first in document order and must not be captured
+    // — nor may it "win" the first-match slot and lock out the real feed.
+    const got = await feedHrefs({
+      '/': [
+        '<link rel="alternate" hreflang="fr" href="/fr/">',
+        '<link rel="alternate" type="text/markdown" href="/index.md">',
+        '<link rel="alternate" type="application/rss+xml" href="/rss.xml">',
+      ].join(''),
+    });
+    expect(got['/']).toBe('/rss.xml');
+  });
+
+  it('is null when every alternate on the page is an hreflang', async () => {
+    const got = await feedHrefs({
+      '/': '<link rel="alternate" hreflang="fr" href="/fr/"><link rel="alternate" hreflang="de" href="/de/">',
+    });
+    expect(got['/']).toBeNull();
+  });
+
+  it('reaches D1 in the feed_href column', async () => {
+    stubHtmlRewriter();
+    serve({ '/': '<link rel="alternate" type="application/atom+xml" href="/feed.xml">' });
+    const { rows, deps } = recordingDeps();
+    await runCrawl(deps, 1);
+    expect(bindOf(rows[0], 'feed_href')).toBe('/feed.xml');
+  });
+
+  it('is recorded per page, not per site', async () => {
+    const got = await feedHrefs({
+      '/': '<a href="/blog/a"></a><a href="/plain"></a><link rel="alternate" type="application/atom+xml" href="/feed.xml">',
+      '/blog/a': '<link rel="alternate" type="application/rss+xml" href="/blog/rss.xml">',
+      '/plain': '<p>nothing</p>',
+    });
+    expect(got).toEqual({ '/': '/feed.xml', '/blog/a': '/blog/rss.xml', '/plain': null });
   });
 });

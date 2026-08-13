@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseSitemap, dedupeAndCap, extractBodyText, MAX_SNAPSHOT_TEXT } from '../src/crawl';
+import { parseSitemap, dedupeAndCap, extractBodyText, resolveFeedHref, MAX_SNAPSHOT_TEXT } from '../src/crawl';
 
 const ORIGIN = 'https://example.com';
 
@@ -202,5 +202,84 @@ describe('extractBodyText', () => {
     expect(text!.length).toBeGreaterThan(MAX_SNAPSHOT_TEXT - 10);
     expect(text!.endsWith('word')).toBe(true); // never cut mid-word
     expect(text).not.toMatch(/\s$/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resolveFeedHref — the advertised feed. This is the decision behind the
+// `link[rel="alternate"]` handler, extracted so it can be tested without a
+// workerd HTMLRewriter (same shape as articleMeta).
+// ---------------------------------------------------------------------------
+
+describe('resolveFeedHref', () => {
+  const PAGE = 'https://example.com/blog/post';
+
+  it('resolves a same-origin feed to a PATH', () => {
+    expect(resolveFeedHref('application/atom+xml', '/feed.xml', PAGE)).toBe('/feed.xml');
+  });
+
+  it('resolves a RELATIVE href against the page it was found on', () => {
+    expect(resolveFeedHref('application/rss+xml', 'rss.xml', PAGE)).toBe('/blog/rss.xml');
+    expect(resolveFeedHref('application/rss+xml', '../rss.xml', PAGE)).toBe('/rss.xml');
+  });
+
+  it('resolves a protocol-relative and an absolute same-origin href to a path too', () => {
+    expect(resolveFeedHref('application/atom+xml', '//example.com/feed.xml', PAGE)).toBe('/feed.xml');
+    expect(resolveFeedHref('application/atom+xml', 'https://example.com/feed.xml', PAGE)).toBe('/feed.xml');
+  });
+
+  it('keeps a CROSS-ORIGIN feed absolute — it is a real feed, but not this site’s file', () => {
+    expect(resolveFeedHref('application/rss+xml', 'https://feeds.feedburner.com/example', PAGE)).toBe(
+      'https://feeds.feedburner.com/example'
+    );
+    // A different scheme or port is a different origin, and the URL must survive whole.
+    expect(resolveFeedHref('application/rss+xml', 'http://example.com/feed.xml', PAGE)).toBe('http://example.com/feed.xml');
+  });
+
+  it('accepts every feed media type, and only those', () => {
+    for (const t of ['application/atom+xml', 'application/rss+xml', 'application/rdf+xml', 'application/feed+json']) {
+      expect(resolveFeedHref(t, '/f', PAGE)).toBe('/f');
+    }
+    for (const t of ['text/html', 'application/xml', 'text/xml', 'application/json', 'text/markdown', 'image/x-icon']) {
+      expect(resolveFeedHref(t, '/f', PAGE)).toBeNull();
+    }
+  });
+
+  it('ignores case and media-type parameters, as a Content-Type does', () => {
+    expect(resolveFeedHref('Application/Atom+XML', '/feed.xml', PAGE)).toBe('/feed.xml');
+    expect(resolveFeedHref('application/rss+xml; charset=utf-8', '/feed.xml', PAGE)).toBe('/feed.xml');
+    expect(resolveFeedHref('  application/atom+xml  ', '/feed.xml', PAGE)).toBe('/feed.xml');
+  });
+
+  it('is NULL for an hreflang alternate — the most common alternate link on the web', () => {
+    // <link rel="alternate" hreflang="fr" href="/fr/blog/post"> carries no type.
+    expect(resolveFeedHref(null, '/fr/blog/post', PAGE)).toBeNull();
+    expect(resolveFeedHref('', '/fr/blog/post', PAGE)).toBeNull();
+    // Nor does an mdtwin / text alternate become a feed.
+    expect(resolveFeedHref('text/markdown', '/blog/post.md', PAGE)).toBeNull();
+  });
+
+  it('is NULL for a missing, blank or unusable href', () => {
+    expect(resolveFeedHref('application/atom+xml', null, PAGE)).toBeNull();
+    expect(resolveFeedHref('application/atom+xml', '   ', PAGE)).toBeNull();
+    // Almost any junk resolves against a base — that is what a base is for —
+    // so the parse guard earns its keep on an invalid AUTHORITY, not on junk.
+    expect(resolveFeedHref('application/atom+xml', 'https://[not-ipv6/feed', PAGE)).toBeNull();
+  });
+
+  it('refuses a non-http(s) scheme — javascript: and data: advertise no feed', () => {
+    expect(resolveFeedHref('application/atom+xml', 'javascript:alert(1)', PAGE)).toBeNull();
+    expect(resolveFeedHref('application/feed+json', 'data:application/json,{}', PAGE)).toBeNull();
+    expect(resolveFeedHref('application/atom+xml', 'mailto:me@example.com', PAGE)).toBeNull();
+  });
+
+  it('decodes HTML entities before resolving, so a query survives intact', () => {
+    // The attribute as WRITTEN in the markup; without decoding, the query would
+    // carry a literal "amp;format" parameter.
+    expect(resolveFeedHref('application/rss+xml', '/feed?type=atom&amp;v=2', PAGE)).toBe('/feed?type=atom&v=2');
+  });
+
+  it('drops a fragment, which cannot address a feed document', () => {
+    expect(resolveFeedHref('application/atom+xml', '/feed.xml#recent', PAGE)).toBe('/feed.xml');
   });
 });

@@ -405,6 +405,19 @@ function fakeDb(t: Tables) {
       t.changes.push(row);
       return { first: row, all: [], meta: {} };
     }
+    // generateFeed's live-override read. Modelled faithfully including the
+    // ORDER BY id — that ordering is what makes "the newest un-reverted change
+    // wins" a real assertion below rather than an accident of insertion.
+    if (/FROM changes\s+WHERE reverted_at IS NULL AND field IN/.test(sql)) {
+      return {
+        first: null,
+        all: t.changes
+          .filter((c) => c.reverted_at === null && (c.field === 'title' || c.field === 'description'))
+          .sort((x, y) => (x.id as number) - (y.id as number))
+          .map((c) => ({ path: c.path, field: c.field, newValue: c.new_value })),
+        meta: {},
+      };
+    }
     if (/FROM changes WHERE id = \?/.test(sql)) return { first: t.changes.find((c) => c.id === b[0]) ?? null, all: [], meta: {} };
     if (/SELECT MAX\(id\) AS id FROM changes/.test(sql)) {
       const idsFor = t.changes.filter((c) => c.path === b[0] && c.field === b[1] && c.reverted_at === null).map((c) => c.id as number);
@@ -501,6 +514,168 @@ describe('generateFeed', () => {
       snapshots: snaps(1, [{ path: '/blog/a' }, { path: '/blog/dateless', datePublished: null }, { path: '/about' }]),
     });
     expect(await generateFeed(d.deps)).toMatchObject({ entries: 1 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Override-wins entry text. The crawl reads the ORIGIN; the edge serves the
+// override. Before this, the feed published the pre-override copy while every
+// reader saw the new one.
+// ---------------------------------------------------------------------------
+
+describe('generateFeed — the feed says what the site says', () => {
+  /** A journal row, as applyOverride writes one. */
+  const change = (id: number, path: string, field: string, new_value: string, reverted_at: string | null = null) =>
+    ({ id, applied_at: '2026-08-01T00:00:00.000Z', path, field, old_value: null, new_value, source: 'proposal', proposal_id: null, reverted_at });
+
+  const titles = (xml: string): string[] => [...xml.matchAll(/ {4}<title>([^<]*)<\/title>/g)].map((m) => m[1]);
+  const summaries = (xml: string): string[] => [...xml.matchAll(/ {4}<summary>([^<]*)<\/summary>/g)].map((m) => m[1]);
+
+  it('publishes the LIVE title, not the crawled one', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title' }]),
+      changes: [change(1, '/blog/a', 'title', 'Approved title — Example')],
+    });
+    expect(titles((await generateFeed(d.deps)).body)).toEqual(['Approved title — Example']);
+  });
+
+  it('publishes the LIVE description, not the crawled one', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', description: 'Crawled summary' }]),
+      changes: [change(1, '/blog/a', 'description', 'Approved summary')],
+    });
+    expect(summaries((await generateFeed(d.deps)).body)).toEqual(['Approved summary']);
+  });
+
+  it('IGNORES a reverted change — the crawl value is live again', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title', description: 'Crawled summary' }]),
+      changes: [
+        change(1, '/blog/a', 'title', 'Rolled back title', '2026-08-02T00:00:00.000Z'),
+        change(2, '/blog/a', 'description', 'Rolled back summary', '2026-08-02T00:00:00.000Z'),
+      ],
+    });
+    const body = (await generateFeed(d.deps)).body;
+    expect(titles(body)).toEqual(['Crawled title']);
+    expect(summaries(body)).toEqual(['Crawled summary']);
+    expect(body).not.toContain('Rolled back');
+  });
+
+  it('takes the NEWEST un-reverted change when a path has several', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title' }]),
+      changes: [
+        change(1, '/blog/a', 'title', 'First try'),
+        change(2, '/blog/a', 'title', 'Second try'),
+      ],
+    });
+    expect(titles((await generateFeed(d.deps)).body)).toEqual(['Second try']);
+  });
+
+  it('overlays only the field that was overridden', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title', description: 'Crawled summary' }]),
+      changes: [change(1, '/blog/a', 'title', 'Approved title')],
+    });
+    const body = (await generateFeed(d.deps)).body;
+    expect(titles(body)).toEqual(['Approved title']);
+    expect(summaries(body)).toEqual(['Crawled summary']);
+  });
+
+  it('changes NOTHING when the change is for a path the feed does not list', async () => {
+    const base = deps({ runs: [{ id: 1, ok: 1 }], snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title' }]) });
+    const withChange = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title' }]),
+      changes: [change(1, '/about', 'title', 'A title for a page that is not an article')],
+    });
+    expect((await generateFeed(withChange.deps)).body).toEqual((await generateFeed(base.deps)).body);
+  });
+
+  it('cannot RESURRECT a page the selection excluded', async () => {
+    // Every reason a row is dropped, each with a live override on it. An
+    // override edits text; it never makes a 404 or a dateless page an entry.
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [
+        { path: '/blog/gone', status: 404 },
+        { path: '/blog/hidden', noindex: 1 },
+        { path: '/blog/broken', error: 'timeout' },
+        { path: '/blog/dateless', datePublished: null },
+        { path: '/about' },
+      ]),
+      changes: [
+        change(1, '/blog/gone', 'title', 'Gone'),
+        change(2, '/blog/hidden', 'title', 'Hidden'),
+        change(3, '/blog/broken', 'title', 'Broken'),
+        change(4, '/blog/dateless', 'title', 'Dateless'),
+        change(5, '/about', 'title', 'About'),
+      ],
+    });
+    const r = await generateFeed(d.deps);
+    expect(r.entries).toBe(0);
+    expect(r.body).not.toContain('<entry>');
+  });
+
+  it('ignores non-text fields — a canonical or jsonld change is not entry copy', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title' }]),
+      changes: [
+        change(1, '/blog/a', 'canonical', 'https://example.com/blog/other'),
+        change(2, '/blog/a', 'jsonld', '{"@type":"Article"}'),
+        change(3, '/blog/a', 'og_image', 'https://example.com/i.png'),
+      ],
+    });
+    const body = (await generateFeed(d.deps)).body;
+    expect(titles(body)).toEqual(['Crawled title']);
+    expect(body).not.toContain('og_image');
+  });
+
+  it('does not overlay DATES — an edited title is not a republication', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', datePublished: '2020-01-02T00:00:00.000Z', title: 'Old post' }]),
+      changes: [change(1, '/blog/a', 'title', 'Freshly rewritten title')],
+    });
+    const body = (await generateFeed(d.deps)).body;
+    expect(titles(body)).toEqual(['Freshly rewritten title']);
+    expect(updates(body)).toEqual(['2020-01-02T00:00:00.000Z']);
+  });
+
+  it('escapes overridden text exactly as it escapes crawled text', async () => {
+    const hostile = 'Bread & Butter <script>alert(1)</script> "quoted" &amp; encoded';
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [{ path: '/blog/a', title: 'Crawled title' }]),
+      changes: [change(1, '/blog/a', 'title', hostile)],
+    });
+    const body = (await generateFeed(d.deps)).body;
+    expect(body).not.toContain('<script>');
+    // decodeEntities runs ONCE, then xmlEscape once: the literal `&` and the
+    // `&amp;` the author typed both arrive as `&amp;`, and no `<` survives raw.
+    expect(titles(body)).toEqual([
+      'Bread &amp; Butter &lt;script&gt;alert(1)&lt;/script&gt; &quot;quoted&quot; &amp; encoded',
+    ]);
+  });
+
+  it('an override on a listed page does not disturb its neighbours', async () => {
+    const d = deps({
+      runs: [{ id: 1, ok: 1 }],
+      snapshots: snaps(1, [
+        { path: '/blog/a', title: 'A', datePublished: '2026-08-03T00:00:00.000Z' },
+        { path: '/blog/b', title: 'B', datePublished: '2026-08-02T00:00:00.000Z' },
+      ]),
+      changes: [change(1, '/blog/b', 'title', 'B, rewritten')],
+    });
+    const body = (await generateFeed(d.deps)).body;
+    expect(titles(body)).toEqual(['A', 'B, rewritten']); // order untouched
+    expect((await generateFeed(d.deps)).entries).toBe(2);
   });
 });
 

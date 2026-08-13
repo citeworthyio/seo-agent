@@ -219,9 +219,60 @@ export function buildAtomFeed(pages: FeedPage[], config: FeedConfig): string {
 }
 
 /**
+ * The LIVE title/description for every path a change has ever touched, as
+ * `path` → { title?, description? }.
+ *
+ * "Live" has exactly one definition in this codebase, and it is the one
+ * `revertChange` enforces: the HIGHEST-id un-reverted change for a (path,
+ * field) is the value in KV, therefore the value the edge serves. Reading it
+ * back the same way is what keeps the feed and the site from disagreeing.
+ *
+ * `new_value` is the FULLY SERVED value, not the approved input —
+ * `applyOverride` stores what `storedOverrideValue` produced, so a title
+ * already carries the site's brand suffix here, exactly as a reader's browser
+ * tab shows it. That is the point: no re-derivation, no second opinion.
+ *
+ * Ordered by id ASCENDING so a later change simply overwrites an earlier one in
+ * the map — same answer as MAX(id), without the correlated subquery.
+ */
+async function liveTextOverrides(
+  deps: Pick<AgentDeps, 'db'>
+): Promise<Map<string, { title?: string; description?: string }>> {
+  const rows = (
+    await deps.db
+      .prepare(
+        `SELECT path, field, new_value AS newValue FROM changes
+          WHERE reverted_at IS NULL AND field IN ('title', 'description') ORDER BY id ASC`
+      )
+      .all<{ path: string; field: string; newValue: string | null }>()
+  ).results;
+  const live = new Map<string, { title?: string; description?: string }>();
+  for (const r of rows ?? []) {
+    if (r.newValue == null) continue;
+    const entry = live.get(r.path) ?? {};
+    if (r.field === 'title') entry.title = r.newValue;
+    else entry.description = r.newValue;
+    live.set(r.path, entry);
+  }
+  return live;
+}
+
+/**
  * Generate the current /feed.xml body from the latest SUCCESSFUL crawl (ok = 1
  * — a half-finished run would publish a feed missing the newest half of the
  * site, which reads to a reader as "nothing was published this week").
+ *
+ * THE FEED SAYS WHAT THE SITE SAYS. The crawl fetches the ORIGIN, so a snapshot
+ * title is the title before the edge rewrote it; an approved override never
+ * reaches these rows, and until 2026-08-12 the feed published the old copy
+ * while every reader and crawler saw the new one. So the live journal is
+ * overlaid onto the crawl rows first — title and description ONLY.
+ *
+ * Nothing else is overlaid, and the overlay cannot change WHICH pages appear:
+ * it writes into rows that already exist and never appends one, so a page the
+ * crawl excluded (a 404, a noindex, a dateless article) stays excluded no
+ * matter how many changes its path has. Dates especially are not overlaid —
+ * there is no date override field, and an edited title is not a republication.
  */
 export async function generateFeed(
   deps: Pick<AgentDeps, 'db' | 'config'>
@@ -238,7 +289,21 @@ export async function generateFeed(
       .bind(run.id)
       .all<FeedPage>()
   ).results;
-  const body = buildAtomFeed(rows, deps.config);
+  // Override wins. A field with no live change keeps the crawl's value, and the
+  // overlaid text takes the identical decodeEntities → xmlEscape path every
+  // other string in the document takes — buildAtomFeed can't tell where a title
+  // came from, which is exactly the property that keeps it safe.
+  const live = await liveTextOverrides(deps);
+  const overlaid = (rows ?? []).map((r) => {
+    const o = live.get(r.path);
+    if (!o) return r;
+    return {
+      ...r,
+      title: o.title ?? r.title,
+      description: o.description ?? r.description,
+    };
+  });
+  const body = buildAtomFeed(overlaid, deps.config);
   // No banned-terms gate, deliberately. Unlike llms.txt this file's prose is
   // ALREADY public in the same words on the page it links to; refusing to
   // publish a feed over a vocabulary preference would hide new articles from

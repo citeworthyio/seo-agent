@@ -166,6 +166,14 @@ export type PageSnapshot = {
   title: string | null;
   description: string | null;
   canonical: string | null;
+  /**
+   * The feed THIS PAGE ADVERTISES — the href of its first feed-typed
+   * `<link rel="alternate">`, resolved (see `resolveFeedHref`): a path when the
+   * feed is the site's own, an absolute URL when it lives elsewhere. null when
+   * the page advertises no feed, which is the common case and the whole reason
+   * the managed feed exists.
+   */
+  feedHref: string | null;
   ogImage: string | null;
   ogType: string | null;
   jsonldTypes: string[];
@@ -551,6 +559,78 @@ export function articleMeta(html: string): ArticleMeta {
 }
 
 /**
+ * The `type` values that make a `<link rel="alternate">` a FEED advertisement.
+ *
+ * The same four the origin-wins sniff treats as an authoritative content type
+ * (feed.ts's FEED_CONTENT_TYPE), because both questions are the same question:
+ * "is the thing at the other end of this a feed?". `rel="alternate"` alone
+ * answers nothing — the web's most common alternate link by a mile is an
+ * hreflang translation, and a stylesheet or an mdtwin can wear the same rel —
+ * so the TYPE is the whole signal, and a link without one advertises no feed.
+ */
+const FEED_LINK_TYPES = new Set([
+  'application/atom+xml',
+  'application/rss+xml',
+  'application/rdf+xml',
+  'application/feed+json',
+]);
+
+/**
+ * A feed-typed alternate link's href, RESOLVED, or null when this link doesn't
+ * advertise a feed.
+ *
+ * Stored resolved rather than raw — the one place this deliberately parts from
+ * `canonical`, which we keep verbatim precisely because the raw string IS the
+ * finding (a canonical's exact spelling is what the rules judge). Nobody wants
+ * to judge a feed link's spelling; every consumer wants to know WHERE the feed
+ * is, and "../feed" answers that only in the company of the page it was found
+ * on — which the database row no longer carries. So:
+ *
+ *  - SAME-ORIGIN → a path (with query, if any). It is the site's own feed, and
+ *    a path is what every caller here already speaks: comparable against
+ *    '/feed.xml', usable as an override path, stable across http/https and
+ *    apex/www spellings of the same site.
+ *  - CROSS-ORIGIN → the absolute URL, kept whole. A Substack or Feedburner feed
+ *    is a real answer to "does this site publish a feed", and flattening it to
+ *    a path would claim the site serves it — a lie that would make the managed
+ *    feed hand back to a file that isn't there.
+ *
+ * The href is entity-decoded first. HTMLRewriter hands back the attribute as
+ * written, so a perfectly ordinary `?utm_source=a&amp;b=c` would otherwise
+ * resolve into a query with a literal "&amp;" parameter in it.
+ *
+ * ⚠ THIS IS NOT AN ORIGIN-WINS SIGNAL, AND MUST NEVER BE USED AS ONE. A page
+ * fetch here deliberately carries NO bypass header — the snapshot's whole job
+ * is to record what a crawler actually receives, injections included — so on a
+ * site where the managed feed is already live, the alternate link the proxy
+ * injects is OUR OWN, and this column will faithfully report `/feed.xml`. A
+ * hand-back that read that as "the site grew its own feed" would delete a
+ * working feed on its next pass. The authority on origin-wins is, and stays,
+ * `feedProposalBlockedReason`, which asks the ORIGIN with the bypass header.
+ * What this column is good for is the opposite question — "does this site
+ * advertise a feed we are NOT serving?" — i.e. discovery, findings, and telling
+ * a site with an /rss.xml apart from one with nothing.
+ */
+export function resolveFeedHref(type: string | null, href: string | null, pageUrl: string): string | null {
+  // Parameters may carry the media type's own parameters (`; charset=utf-8`),
+  // exactly as a Content-Type header does.
+  const media = (type ?? '').split(';')[0].trim().toLowerCase();
+  if (!FEED_LINK_TYPES.has(media)) return null;
+  const raw = decodeEntities(href ?? '').trim();
+  if (!raw) return null;
+  let u: URL;
+  try {
+    u = new URL(raw, pageUrl);
+  } catch {
+    return null; // an unparseable href advertises nothing
+  }
+  // A javascript:/data:/mailto: alternate is not a feed location.
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  u.hash = '';
+  return u.origin === new URL(pageUrl).origin ? `${u.pathname}${u.search}` : u.toString();
+}
+
+/**
  * One fetched page: the snapshot, plus (when `collectLinks`) the same-origin
  * followable links found on it and the Location of a redirect. The link fields
  * are empty in sitemap mode — discovery there is the sitemap's job.
@@ -565,6 +645,7 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
     title: null,
     description: null,
     canonical: null,
+    feedHref: null,
     ogImage: null,
     ogType: null,
     jsonldTypes: [],
@@ -622,6 +703,17 @@ async function fetchPage(entry: SitemapEntry, collectLinks = false): Promise<Fet
         .on('link[rel="canonical"]', {
           element(el) {
             snap.canonical = el.getAttribute('href');
+          },
+        })
+        // FIRST feed-typed alternate wins, in document order — HTMLRewriter
+        // streams, so "first handler call" IS document order. A page that
+        // advertises both an Atom and an RSS copy of the same feed is
+        // advertising ONE feed twice, and the head's own order is the site's
+        // own preference; a second link never overwrites the first.
+        .on('link[rel="alternate"]', {
+          element(el) {
+            if (snap.feedHref !== null) return;
+            snap.feedHref = resolveFeedHref(el.getAttribute('type'), el.getAttribute('href'), entry.loc);
           },
         })
         .on('meta[property="og:image"]', {
@@ -830,8 +922,8 @@ export async function runCrawl(
   const fetchedAt = new Date().toISOString();
   const insert = deps.db.prepare(
     `INSERT INTO page_snapshots
-     (run_id, path, status, title, description, canonical, og_image, og_type, jsonld_types, noindex, lastmod, error, fetched_at, text, word_count, date_published, date_modified, author)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (run_id, path, status, title, description, canonical, og_image, og_type, jsonld_types, noindex, lastmod, error, fetched_at, text, word_count, date_published, date_modified, author, feed_href)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   // Chunk the batch — one DB.batch per SNAPSHOT_BATCH_SIZE statements (repo
   // convention; a single unbounded batch can exceed D1's per-batch limit).
@@ -856,7 +948,8 @@ export async function runCrawl(
           s.wordCount,
           s.datePublished,
           s.dateModified,
-          s.author
+          s.author,
+          s.feedHref
         )
       )
     );

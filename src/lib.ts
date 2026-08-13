@@ -40,7 +40,13 @@ export { depsFromEnv } from './deps.js';
 export { startRun, claimRun, runPipeline, statusData } from './actions.js';
 // `extractBodyText` / `MAX_SNAPSHOT_TEXT` are exported for hosts that want the
 // same JS-free body-text reading the crawl stores (see PageSnapshot.text).
-export { runCrawl, prunePageSnapshots, extractBodyText, MAX_SNAPSHOT_TEXT } from './crawl.js';
+// `resolveFeedHref` is the decision behind `page_snapshots.feed_href`: given a
+// `<link rel="alternate">`'s type and href and the page's URL, the feed that
+// page advertises (same-origin → a path, cross-origin → the absolute URL) or
+// null. Public so a host writing its own snapshot rows fills the column with
+// the same semantics the library reads — and note the warning on it: this is a
+// DISCOVERY signal, never an origin-wins one.
+export { runCrawl, prunePageSnapshots, extractBodyText, resolveFeedHref, MAX_SNAPSHOT_TEXT } from './crawl.js';
 // `articleSection` is the ONE answer to "is this page in the article section",
 // and it is public because a host that lists, counts or labels article pages
 // must ask it rather than re-deriving a startsWith: an INFERRED section is

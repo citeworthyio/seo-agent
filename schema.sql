@@ -48,7 +48,27 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
   -- The FIRST author name the Article node yields: `author` as a string,
   -- `author.name` of a Person/Organization node, or the first entry of an
   -- author array. NULL when absent or not a name.
-  author TEXT
+  author TEXT,
+  -- The feed THIS PAGE ADVERTISES: the href of the FIRST `<link rel="alternate">`
+  -- in document order whose type is application/atom+xml, rss+xml, rdf+xml or
+  -- feed+json, RESOLVED against the page's own URL — a path (with query) when
+  -- the feed is same-origin, the absolute URL when it is not, because a
+  -- Substack or Feedburner feed is a real feed and calling it a path of this
+  -- site would be a lie. Unlike `canonical`, which is stored exactly as written
+  -- because its spelling IS the finding, this is stored resolved: the question
+  -- it answers is "where is the feed", and a relative href stops answering that
+  -- the moment it leaves the page it was found on. An hreflang alternate never
+  -- lands here — the type is the whole signal. NULL when the page advertises no
+  -- feed (the common case, and the reason the managed feed exists) and on rows
+  -- that predate this column.
+  --
+  -- NOT AN ORIGIN-WINS SIGNAL. Page fetches carry no bypass header (a snapshot
+  -- must show what a crawler really receives), so once a managed feed is live
+  -- this column reports the link the edge itself injects. Reading it as "the
+  -- site grew its own feed" would hand back — and delete — a working feed. Ask
+  -- the origin (feed.ts's feedProposalBlockedReason) for that question; use
+  -- this one for discovery: does the site advertise a feed we don't serve?
+  feed_href TEXT
 );
 -- UPGRADING AN EXISTING DATABASE (added v1.27.0): `npm run db:init` is
 -- CREATE-only by design, so it will NOT add page_snapshots.text / .word_count to
@@ -69,6 +89,9 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
 --     --command "ALTER TABLE page_snapshots ADD COLUMN date_modified TEXT"
 --   wrangler d1 execute seo-agent-db --remote \
 --     --command "ALTER TABLE page_snapshots ADD COLUMN author TEXT"
+-- And for the advertised-feed column (added v1.31.0):
+--   wrangler d1 execute seo-agent-db --remote \
+--     --command "ALTER TABLE page_snapshots ADD COLUMN feed_href TEXT"
 CREATE INDEX IF NOT EXISTS idx_snapshots_run ON page_snapshots (run_id);
 CREATE INDEX IF NOT EXISTS idx_snapshots_path ON page_snapshots (path);
 
