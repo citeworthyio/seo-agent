@@ -342,3 +342,56 @@ describe('lib entry point exposes the drafting dedupe key', () => {
     expect(fieldForRule('llms_txt_missing')).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// The drafter reads the page's stored body text.
+// ---------------------------------------------------------------------------
+
+describe('draftWithTrace — stored page text as the excerpt', () => {
+  // Minimal D1 stand-in: rows are snapshots for one path, newest id wins.
+  const dbWith = (rows: { id: number; text: string | null }[]) => ({
+    prepare: (sql: string) => ({
+      bind: (path: string) => ({
+        first: async () => {
+          expect(sql).toContain('page_snapshots');
+          expect(path).toBe('/a');
+          return [...rows].sort((x, y) => y.id - x.id)[0] ?? null;
+        },
+      }),
+    }),
+  });
+  const userPrompt = (calls: any[]) => calls[0].messages.at(-1).content as string;
+
+  it('puts the newest snapshot text in the prompt as the page excerpt', async () => {
+    const { ai, calls } = scriptedAi([CLEAN]);
+    const db = dbWith([{ id: 1, text: 'Old body about gadgets.' }, { id: 2, text: 'New body about sprockets.' }]);
+    const r = await draftWithTrace({ ai, config: cfg(), db } as any, { path: '/a', title: 'A', current: null });
+    expect(r.value).toBe(CLEAN);
+    expect(userPrompt(calls)).toContain('Page content excerpt:\nNew body about sprockets.');
+    expect(userPrompt(calls)).not.toContain('gadgets');
+  });
+
+  it('still drafts with no excerpt when the snapshot has no text', async () => {
+    const { ai, calls } = scriptedAi([CLEAN]);
+    const r = await draftWithTrace({ ai, config: cfg(), db: dbWith([{ id: 1, text: null }]) } as any, { path: '/a', title: 'A', current: null });
+    expect(r.value).toBe(CLEAN);
+    expect(userPrompt(calls)).not.toContain('Page content excerpt');
+  });
+
+  it('still drafts when the database read throws', async () => {
+    const { ai, calls } = scriptedAi([CLEAN]);
+    const db = { prepare: () => { throw new Error('d1 down'); } };
+    const r = await draftWithTrace({ ai, config: cfg(), db } as any, { path: '/a', title: 'A', current: null });
+    expect(r.value).toBe(CLEAN);
+    expect(userPrompt(calls)).not.toContain('Page content excerpt');
+  });
+
+  it('caps long text at a word boundary', async () => {
+    const { ai, calls } = scriptedAi([CLEAN]);
+    const db = dbWith([{ id: 1, text: 'word '.repeat(1000) }]);
+    await draftWithTrace({ ai, config: cfg(), db } as any, { path: '/a', title: 'A', current: null });
+    const excerpt = userPrompt(calls).split('Page content excerpt:\n')[1].split('\n')[0];
+    expect(excerpt.length).toBeLessThanOrEqual(2000);
+    expect(excerpt.endsWith('word')).toBe(true);
+  });
+});

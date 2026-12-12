@@ -399,6 +399,26 @@ async function pageContext(cfg: SiteConfig, path: string): Promise<string> {
   }
 }
 
+// The crawl's stored body text for a path (newest snapshot), trimmed at a word
+// boundary. The drafter used to see only path/title/description and invented
+// claims; this is the page itself. Any miss or read error degrades to "".
+const STORED_EXCERPT_CAP = 2000;
+async function storedPageText(db: AgentDeps['db'] | undefined, path: string): Promise<string> {
+  if (!db) return '';
+  try {
+    const row = await db.prepare('SELECT text FROM page_snapshots WHERE path = ? ORDER BY id DESC LIMIT 1')
+      .bind(path)
+      .first<{ text: string | null }>();
+    const text = (row?.text ?? '').replace(/\s+/g, ' ').trim();
+    if (text.length <= STORED_EXCERPT_CAP) return text;
+    const cut = text.slice(0, STORED_EXCERPT_CAP);
+    const sp = cut.lastIndexOf(' ');
+    return (sp > 0 ? cut.slice(0, sp) : cut).trim();
+  } catch {
+    return '';
+  }
+}
+
 export type DraftTrace = { rawShape: string; raw: string; sanitized: string; reason: string | null };
 
 type DraftInput = { path: string; title: string | null; current: string | null; rule?: string; detail?: string | null; description?: string | null };
@@ -500,14 +520,17 @@ export function sanitizeJsonLd(raw: string): string {
 
 /** Draft + validate with full intermediates — powers both the pipeline and the /proposals/dry-run diagnostics endpoint. */
 export async function draftWithTrace(
-  deps: Pick<AgentDeps, 'ai' | 'config'>,
+  deps: Pick<AgentDeps, 'ai' | 'config'> & { db?: AgentDeps['db'] },
   input: { path: string; title: string | null; current: string | null; rule?: string; detail?: string | null; description?: string | null }
 ): Promise<{ value: string | null; trace: DraftTrace[] }> {
   const ai = deps.ai as unknown as TextGenAi;
   const cfg = deps.config;
   // No rule (the dry-run endpoint) means the original lane: a description.
   const field: DraftField = input.rule ? fieldForRule(input.rule) ?? 'description' : 'description';
-  const context = await pageContext(cfg, input.path);
+  // The article API excerpt wins when configured; otherwise a description draft
+  // falls back to the crawl's stored body text (title/jsonld lanes unchanged).
+  const fetched = await pageContext(cfg, input.path);
+  const context = fetched || (field === 'description' ? await storedPageText(deps.db, input.path) : '');
   // The rewrite rules ask for a DIFFERENT description, not merely a valid one,
   // so "unchanged from what we serve" is a validation failure for them and the
   // retry turn gets to say so. It is not applied to the length/presence rules:
@@ -567,7 +590,7 @@ export async function draftWithTrace(
   return { value: null, trace };
 }
 
-async function draft(deps: Pick<AgentDeps, 'ai' | 'config'>, input: DraftInput): Promise<string | null> {
+async function draft(deps: Pick<AgentDeps, 'ai' | 'config'> & { db?: AgentDeps['db'] }, input: DraftInput): Promise<string | null> {
   const { value, trace } = await draftWithTrace(deps, input);
   if (!value) {
     console.log(JSON.stringify({ evt: 'proposal_dropped', path: input.path, reasons: trace.map((t) => t.reason) }));
