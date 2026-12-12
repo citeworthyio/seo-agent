@@ -90,7 +90,7 @@ describe('the drafting prompt for a low-CTR page', () => {
   });
 
   it('leaves the length/presence rules on the original brief', async () => {
-    for (const rule of ['missing_description', 'short_description', 'long_description', 'truncated_description', undefined]) {
+    for (const rule of ['missing_description', 'short_description', 'truncated_description', undefined]) {
       const msg = await userMessage(rule);
       expect(msg.endsWith('Write the meta description.')).toBe(true);
       expect(msg).not.toMatch(/choosing something else/);
