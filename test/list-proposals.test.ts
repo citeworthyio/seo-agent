@@ -1,24 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
 import { listProposals } from '../src/actions';
-
-// A fake D1 cannot express a JOIN, so this runs the real query against a real
-// SQLite (node:sqlite) built from schema.sql, behind a minimal D1 shim.
-const realDeps = () => {
-  const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
-  const db = {
-    prepare: (sql: string) => {
-      const mk = (binds: unknown[]): any => ({
-        bind: (...b: unknown[]) => mk(b),
-        all: async () => ({ results: sqlite.prepare(sql).all(...(binds as any[])) }),
-      });
-      return mk([]);
-    },
-  };
-  return { sqlite, deps: { db } as any };
-};
+import { realDeps } from './sqlite-d1';
 
 describe('listProposals — finding_rule', () => {
   it('returns the rule of the finding a proposal came from, and null without one', async () => {
