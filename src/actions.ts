@@ -439,7 +439,8 @@ export async function draftFinding(deps: Pick<AgentDeps, 'db' | 'draftQueue'>, i
 
 export async function listProposals(deps: Pick<AgentDeps, 'db'>, status = 'proposed') {
   const rows = await deps.db.prepare(
-    'SELECT id, created_at, path, field, current_value, proposed_value, rationale, model, status FROM proposals WHERE status = ? ORDER BY id LIMIT 200'
+    'SELECT p.id, p.created_at, p.path, p.field, p.current_value, p.proposed_value, p.rationale, p.model, p.status, f.rule AS finding_rule '
+    + 'FROM proposals p LEFT JOIN findings f ON f.id = p.finding_id WHERE p.status = ? ORDER BY p.id LIMIT 200'
   )
     .bind(status)
     .all();
