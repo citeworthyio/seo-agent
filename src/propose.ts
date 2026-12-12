@@ -179,6 +179,7 @@ const systemPrompt = (cfg: SiteConfig): string => {
   return [
     `You write meta descriptions for ${cfg.siteName} (${cfg.siteUrl}), ${cfg.siteDescription}.`,
     ...(guidance ? [`House style for this site: ${guidance}`] : []),
+    'State only what the page itself states in its title, current description or content excerpt; invent no products, numbers, claims or dates, and let house style shape the wording, never add facts.',
     'Voice: plain, confident, direct. No hype, no buzzwords, no exclamation marks, no emoji, no quotation marks.',
     'Output ONLY the meta description text: one or two complete sentences, between 100 and 158 characters total, ending with a period.',
   ].join('\n');
@@ -308,6 +309,30 @@ export function dedupeTitleSuffix(title: string | null | undefined, suffix: stri
   if (!core.endsWith(suffix)) return null;
   const deduped = core.slice(0, -suffix.length).trim();
   return deduped || null;
+}
+
+/**
+ * The deterministic fix for long_description: keep whole sentences from the
+ * start of the current description, dropping from the end, until it fits the
+ * 100-158 window the drafter is told to hit. Adds no words, so it cannot
+ * invent a fact. Returns null when no sentence boundary lands in the window
+ * (one long sentence, or leading sentences under 100), which sends the job to
+ * the model with the shorten task. Callers still run invalidReason on it.
+ */
+export function trimDescription(current: string | null | undefined): string | null {
+  const text = (current ?? '').replace(/\s+/g, ' ').trim();
+  // Lazy up to closing punctuation that is followed by a space or the end, so
+  // a period inside a token (v2.0, Example.com) never ends a sentence.
+  const sentences = text.match(/.+?[.!?]+(?=\s|$)/g)?.map((x) => x.trim());
+  if (!sentences) return null;
+  // Text after the last full sentence (no closing punctuation) is already a
+  // dropped tail, so every matched sentence may be kept in that case.
+  const hasTail = sentences.join(' ').length < text.length;
+  for (let n = sentences.length - (hasTail ? 0 : 1); n >= 1; n--) {
+    const kept = sentences.slice(0, n).join(' ');
+    if (kept.length <= 158) return kept.length >= 100 && text.startsWith(kept) ? kept : null;
+  }
+  return null;
 }
 
 /** Two titles are "the same" once the site's appended suffix is discounted. */
@@ -448,6 +473,12 @@ const DESCRIPTION_RULE_TASK: Record<string, string> = {
     + 'something else. Write a different one that says plainly what the reader gets on this page and why it '
     + 'answers what they were searching for. Lead with the substance, not the site. Promise nothing the page '
     + 'does not actually deliver, and do not restate the current description.',
+  // A shortening job, not a rewrite: the owner's facts and wording are right,
+  // only the length is wrong. See trimDescription for the model-free path;
+  // this is the fallback when no sentence boundary fits.
+  long_description:
+    'The current description is too long. Shorten it to fit the length limit. Keep every fact and as much of '
+    + 'the current wording as possible. Add nothing that is not already in it.',
 };
 
 const descriptionUserPrompt = (input: DraftInput, context: string): string =>
@@ -706,6 +737,13 @@ export async function draftAndCreate(
   const deterministic = job.rule === 'doubled_title_suffix' ? dedupeTitleSuffix(job.current, cfg.titleBrandSuffix) : null;
   const dedupedOk = deterministic && !invalidTitleReason(deterministic, cfg, job.current) ? deterministic : null;
 
+  // long_description is shortened, not rewritten: try whole leading sentences
+  // first and use them only if the description validator accepts them. A trim
+  // is a strict prefix of the current value, so nothing treats it as unchanged
+  // (the unchanged check is for REWRITE_DESCRIPTION_RULES only).
+  const trimmed = job.rule === 'long_description' ? trimDescription(job.current) : null;
+  const trimmedOk = trimmed && !invalidReason(trimmed, cfg) ? trimmed : null;
+
   // The canonical field is DETERMINISTIC ONLY (see CANONICAL_RULES): the value
   // is the same expression the rule checked against, and a computed URL that
   // fails validation is dropped — never handed to a model to guess at.
@@ -721,6 +759,7 @@ export async function draftAndCreate(
   } else {
     value =
       dedupedOk ??
+      trimmedOk ??
       (await draft(deps, {
         path: job.path,
         title: job.title,
@@ -738,7 +777,7 @@ export async function draftAndCreate(
     `INSERT INTO proposals (created_at, finding_id, path, field, current_value, proposed_value, rationale, model)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
   )
-    .bind(now, job.findingId, job.path, field, job.current, value, job.rule, dedupedOk || field === 'canonical' ? 'deterministic' : cfg.aiModel)
+    .bind(now, job.findingId, job.path, field, job.current, value, job.rule, dedupedOk || trimmedOk || field === 'canonical' ? 'deterministic' : cfg.aiModel)
     .first<{ id: number }>();
 
   const autoFields = new Set(cfg.autoApplyFields);
