@@ -32,7 +32,7 @@ describe('resolveSiteConfig defaults', () => {
     expect(c.cronDay).toBe(1);
     expect(c.geminiModel).toBe('gemini-flash-latest');
     expect(c.perplexityModel).toBe('sonar');
-    expect(c.openaiModel).toBe('gpt-5-mini');
+    expect(c.openaiModel).toBe('gpt-6.1-terra');
     expect(c.anthropicModel).toBe('claude-sonnet-5');
   });
 });
