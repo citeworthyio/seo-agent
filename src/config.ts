@@ -251,7 +251,7 @@ export function resolveSiteConfig(vars: Record<string, string | undefined>): Sit
       cronDay: clampCronDay(vars.CITATION_CRON_DAY),
       geminiModel: vars.CITATION_GEMINI_MODEL || 'gemini-flash-latest',
       perplexityModel: vars.CITATION_PERPLEXITY_MODEL || 'sonar',
-      openaiModel: vars.CITATION_OPENAI_MODEL || 'gpt-5-mini',
+      openaiModel: vars.CITATION_OPENAI_MODEL || 'gpt-6.1-terra',
       anthropicModel: vars.CITATION_ANTHROPIC_MODEL || 'claude-sonnet-5',
     },
   };
